@@ -133,6 +133,7 @@ go-magic-desktop/
 │   ├── icons/                  # 应用图标
 │   └── resources/              # 打包用的后端二进制（构建时生成）
 ├── scripts/sync-version.mjs    # 将 git tag 写入所有版本字段
+├── scripts/release-tag.mjs     # 安全打 tag 并发版（避开 skip-ci 陷阱、验证 CI）
 ├── .github/workflows/build.yml # 多平台 CI + 发布
 └── package.json                # Node.js 配置
 ```
@@ -462,8 +463,26 @@ winget install Microsoft.WebView2
 
 ### 发布流程
 
+推荐用辅助脚本打 tag，它会自动避开 GitHub 的 `[skip ci]` 静默跳过陷阱、走代理
+推送，并在推送后确认 CI 已被触发：
+
 ```bash
-git tag v1.0.0
+npm run release -- v1.0.0          # 内部调用 scripts/release-tag.mjs
+npm run release -- v1.0.0 --dry-run  # 先看计划不执行
+```
+
+> **为什么需要它**：GitHub 规定 tag 指向的 commit 若含 `[skip ci]` / `[no ci]` /
+> `[skip actions]` / `skip-checks:true`，该 tag 的 push **不会触发任何 workflow**，
+> 且 Actions 运行列表里毫无记录（表现为「打了 tag 没反应」）。CI 自动提交的
+> `latest.json` 更新曾带 `[skip ci]`，若在该提交上直接打 tag 就会中招。脚本会从
+> HEAD 向上找最近的干净 commit 作为基点，并在 CI 侧验证触发结果。代理默认
+> `http://127.0.0.1:7897`，可用 `RELEASE_PROXY` 环境变量覆盖，或加 `--no-proxy` 直连。
+
+也可以完全手动，但**务必确认基点 commit 不含上述 skip 标记**：
+
+```bash
+git log -1 --format=%B HEAD | grep -iE '\[(skip ci|no ci|skip actions)\]|skip-checks' && echo "基点不干净，请换一个" || true
+git tag -a v1.0.0 -m v1.0.0
 git push origin v1.0.0
 ```
 

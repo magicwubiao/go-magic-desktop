@@ -21,6 +21,13 @@ concurrency:
   #     git, or run it manually with workflow_dispatch;
   #   - a manual workflow_dispatch on the same ref cancels an in-progress
   #     push build, by design.
+  #
+  # Tag pushes have one more silent-skip trap: if the commit the tag points
+  # at has [skip ci] / [no ci] / [skip actions] / a skip-checks trailer in its
+  # message, GitHub does NOT run this workflow at all — and the run list shows
+  # nothing, so it looks like the tag push never happened. This is why the
+  # latest.json commit below deliberately has no [skip ci] marker, and why
+  # `npm run release` verifies the base commit before tagging.
   cancel-in-progress: true
 
 jobs:
@@ -242,7 +249,12 @@ jobs:
             echo "latest.json already points at this release; nothing to push."
             exit 0
           fi
-          git commit -m "chore(release): latest.json -> ${RELEASE_TAG} [skip ci]"
+          # No [skip ci] marker on purpose. Pushes made with GITHUB_TOKEN
+          # never trigger a new workflow run (GitHub's built-in recursion
+          # guard), so the marker is redundant. Worse, when a later release
+          # tag is placed on this commit, GitHub silently skips the tag-push
+          # build because the pointed-to commit message contains [skip ci].
+          git commit -m "chore(release): latest.json -> ${RELEASE_TAG}"
           git push origin HEAD:master
 
       # jsDelivr caches branch files for up to a day, so the freshly pushed

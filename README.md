@@ -134,6 +134,7 @@ go-magic-desktop/
 │   ├── icons/                  # Application icons
 │   └── resources/              # Bundled backend binary (populated at build time)
 ├── scripts/sync-version.mjs    # Stamps the git tag into all version fields
+├── scripts/release-tag.mjs     # Safe tagging: dodges skip-ci, verifies CI run
 ├── .github/workflows/build.yml # Multi-platform CI + release
 └── package.json                # Node.js configuration
 ```
@@ -482,8 +483,27 @@ installers reported themselves as 0.6.23 and nagged about updates forever.
 
 ### Release flow
 
+Use the helper script — it sidesteps GitHub's silent `[skip ci]` trap, pushes via
+proxy, and verifies that CI was actually triggered:
+
 ```bash
-git tag v1.0.0
+npm run release -- v1.0.0            # wraps scripts/release-tag.mjs
+npm run release -- v1.0.0 --dry-run  # preview without changing anything
+```
+
+> **Why**: GitHub skips the tag-push workflow entirely (with no run recorded)
+> when the commit a tag points at contains `[skip ci]` / `[no ci]` /
+> `[skip actions]` / `skip-checks:true`. CI's automated `latest.json` commit used
+> to carry that marker, so tagging on top of it looked like "tag did nothing".
+> The script walks back from HEAD to the nearest clean commit and confirms the
+> run on the CI side. Proxy defaults to `http://127.0.0.1:7897`; override with
+> `RELEASE_PROXY` or pass `--no-proxy`.
+
+Manual tagging is fine too, but **make sure the base commit has no skip marker**:
+
+```bash
+git log -1 --format=%B HEAD | grep -iE '\[(skip ci|no ci|skip actions)\]|skip-checks' && echo "dirty base, pick another" || true
+git tag -a v1.0.0 -m v1.0.0
 git push origin v1.0.0
 ```
 
