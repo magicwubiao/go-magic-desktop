@@ -18,6 +18,12 @@ tauri-build = { version = "2.1", features = [] }
 tauri = { version = "2.1" }
 tauri-plugin-log = "2.1"
 tauri-plugin-dialog = "2.1"
+# Global hotkeys replace the native menu bar (removed so its Win10 light-gray
+# background no longer clashes with the white webview page). Pinned to 2.3.x:
+# it keeps the crate's declared rust-version at 1.77.2, matching this project;
+# 2.4.x raises the MSRV to 1.90. Registered on the Rust side only — no frontend
+# permission is needed.
+tauri-plugin-global-shortcut = "2.3.2"
 # Enforces a single running instance: a second launch detects the first via a
 # named mutex (Win32 on Windows), hands its argv over, and exits immediately —
 # long before any backend is spawned. Two live shells would otherwise fight

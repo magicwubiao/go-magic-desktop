@@ -18,10 +18,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use tauri_plugin_global_shortcut::{
+    GlobalShortcutExt, Shortcut, ShortcutState,
+};
 
 mod backend;
 mod locales;
@@ -51,6 +53,128 @@ fn show_error_dialog(app_handle: &AppHandle, title: &str, message: &str) {
         .title(title)
         .buttons(MessageDialogButtons::Ok)
         .show(|_| {});
+}
+
+/// Actions that used to live behind the native menu bar. The menu was removed
+/// because its Win10 light-gray background clashed with the white webview page;
+/// each action is now reachable through a global shortcut (see
+/// `register_shell_shortcuts`). Editing commands (cut/copy/paste/select-all)
+/// and minimize/maximize are intentionally not duplicated here: the webview
+/// already provides the former via Ctrl+C/V/X/A, and the window has native
+/// minimize/maximize buttons.
+fn handle_shell_action(app: &AppHandle, action: &str) {
+    match action {
+        "about_app" => {
+            let text = shell_text();
+            let about = fill(
+                text.dialog_about_body,
+                &[
+                    env!("APP_VERSION"),
+                    option_env!("GIT_COMMIT").unwrap_or("unknown"),
+                    option_env!("BUILD_TIME").unwrap_or("unknown"),
+                ],
+            );
+            app.dialog()
+                .message(about)
+                .title(text.dialog_about_title)
+                .buttons(MessageDialogButtons::Ok)
+                .show(|_| {});
+        }
+        "check_updates" => {
+            // The hidden window reports back through `update_check_finished`,
+            // which shows the result dialog because the manual flag is set.
+            MANUAL_UPDATE_CHECK.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Err(e) = spawn_update_check(app) {
+                MANUAL_UPDATE_CHECK.store(false, std::sync::atomic::Ordering::SeqCst);
+                log::warn!("[shortcut] manual check failed to open window: {}", e);
+                let text = shell_text();
+                app.dialog()
+                    .message(text.dialog_check_spawn_failed)
+                    .title(text.dialog_check_updates_title)
+                    .buttons(MessageDialogButtons::Ok)
+                    .show(|_| {});
+            }
+        }
+        "toggle_pin" => {
+            if let Some(window) = app.get_webview_window("main") {
+                let pinned = !window.is_always_on_top().unwrap_or(false);
+                if let Err(e) = window.set_always_on_top(pinned) {
+                    log::warn!("[shortcut] failed to toggle always-on-top: {}", e);
+                }
+            }
+        }
+        "reload_page" => {
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(e) = window.eval("location.reload()") {
+                    log::warn!("[shortcut] failed to reload page: {}", e);
+                }
+            }
+        }
+        "open_log_dir" | "open_data_dir" => {
+            let dir = if action == "open_log_dir" {
+                app.path().app_log_dir()
+            } else {
+                app.path().app_data_dir()
+            };
+            match dir {
+                Ok(dir) => {
+                    // The log dir may not exist yet on a fresh install;
+                    // opening a missing folder would silently no-op.
+                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                        log::warn!("[shortcut] failed to create {:?}: {}", dir, e);
+                    }
+                    if let Err(e) = open::that(&dir) {
+                        log::warn!("[shortcut] failed to open {:?}: {}", dir, e);
+                    }
+                }
+                Err(e) => log::warn!("[shortcut] failed to resolve directory: {}", e),
+            }
+        }
+        "restart_backend" => trigger_backend_restart(app),
+        "open_docs" => {
+            if let Err(e) = open::that("https://magictech.cc/docs.html") {
+                log::warn!("[shortcut] failed to open docs: {}", e);
+            }
+        }
+        "quit_app" => {
+            // Same path as closing the main window: persist geometry first,
+            // then stop the backend off the UI thread and exit once it is gone.
+            save_window_state(app);
+            shutdown_and_exit(app);
+        }
+        _ => {}
+    }
+}
+
+/// Registers the global shortcuts that replace the native menu bar. Each
+/// binding maps to an action id handled by `handle_shell_action`. Ctrl+Alt
+/// combinations were chosen to avoid the OS and the webview's own bindings.
+/// Registration is best-effort: a key already taken by another app must not
+/// prevent startup.
+fn register_shell_shortcuts(app: &AppHandle) {
+    let bindings: [(&str, &str); 8] = [
+        ("Ctrl+Alt+P", "toggle_pin"),
+        ("Ctrl+Alt+R", "reload_page"),
+        ("Ctrl+Alt+U", "check_updates"),
+        ("Ctrl+Alt+I", "about_app"),
+        ("Ctrl+Alt+L", "open_log_dir"),
+        ("Ctrl+Alt+D", "open_data_dir"),
+        ("Ctrl+Alt+B", "restart_backend"),
+        ("Ctrl+Alt+H", "open_docs"),
+    ];
+
+    for (combo, action) in bindings {
+        let action = action.to_string();
+        if let Err(e) = app.global_shortcut().on_shortcut(combo, move |app, _: &Shortcut, event| {
+            // Global shortcuts fire on both key-down and key-up; act only on
+            // key-down so a single press never runs the action twice.
+            if matches!(event.state, ShortcutState::Pressed) {
+                handle_shell_action(app, &action);
+            }
+        }) {
+            log::warn!("[shortcut] failed to register {}: {}", combo, e);
+        }
+    }
 }
 
 pub(crate) fn open_external_link(_app_handle: &AppHandle, url: &str) {
@@ -291,6 +415,9 @@ fn main() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
+        // Global shortcuts replace the native menu bar. Registered here so the
+        // plugin's state exists before `register_shell_shortcuts` runs in setup.
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let app_handle = app.handle().clone();
 
@@ -474,147 +601,14 @@ fn main() {
             };
 
             // ----------------------------------------------------------------
-            // Native menu bar (labels come from `shell_text()`, which follows
-            // the OS language; see `locales.rs`):
-            //
-            //   编辑/Edit(E)  窗口/Window(W)  帮助/Help(H)  关于/About(A)
-            //
-            // Predefined items run natively; on Windows cut/copy/paste/
-            // select_all and minimize/maximize are supported, while undo/redo/
-            // fullscreen are not (docs.rs: "Windows / Linux: Unsupported") —
-            // those are deliberately left out instead of shipping no-ops.
-            // Custom items dispatch through `.on_menu_event` below. Built
-            // best-effort: a menu error is logged, never fatal to startup.
-            let app_menu: tauri::Result<Menu<tauri::Wry>> = (|| {
-                let handle = &app_handle;
-                let text = shell_text();
-
-                // 编辑(E): standard clipboard actions, native accelerators.
-                let edit_submenu = Submenu::with_id(handle, "edit_menu", text.edit_menu, true)?;
-                edit_submenu.append(&PredefinedMenuItem::cut(handle, Some(text.edit_cut))?)?;
-                edit_submenu.append(&PredefinedMenuItem::copy(handle, Some(text.edit_copy))?)?;
-                edit_submenu.append(&PredefinedMenuItem::paste(handle, Some(text.edit_paste))?)?;
-                edit_submenu.append(&PredefinedMenuItem::separator(handle)?)?;
-                edit_submenu.append(&PredefinedMenuItem::select_all(
-                    handle,
-                    Some(text.edit_select_all),
-                )?)?;
-
-                // 窗口(W): native window commands plus custom toggles.
-                let window_submenu =
-                    Submenu::with_id(handle, "window_menu", text.window_menu, true)?;
-                window_submenu.append(&PredefinedMenuItem::minimize(
-                    handle,
-                    Some(text.window_minimize),
-                )?)?;
-                window_submenu.append(&PredefinedMenuItem::maximize(
-                    handle,
-                    Some(text.window_maximize),
-                )?)?;
-                window_submenu.append(&PredefinedMenuItem::separator(handle)?)?;
-                // 置顶 is a toggle: a clone of the checkbox item is kept in
-                // managed state so the event handler can keep the checkmark in
-                // sync with the window's actual always-on-top flag.
-                let pin_item = CheckMenuItem::with_id(
-                    handle,
-                    "toggle_pin",
-                    text.window_pin,
-                    true,
-                    false,
-                    None::<&str>,
-                )?;
-                app_handle.manage(Mutex::new(Some(pin_item.clone())));
-                window_submenu.append(&pin_item)?;
-                window_submenu.append(&PredefinedMenuItem::separator(handle)?)?;
-                window_submenu.append(&MenuItem::with_id(
-                    handle,
-                    "reload_page",
-                    text.window_reload,
-                    true,
-                    Some("F5"),
-                )?)?;
-
-                // 帮助(H): update check, diagnostics, external links.
-                let help_submenu = Submenu::with_id(handle, "help_menu", text.help_menu, true)?;
-                help_submenu.append(&MenuItem::with_id(
-                    handle,
-                    "check_updates",
-                    text.help_check_updates,
-                    true,
-                    None::<&str>,
-                )?)?;
-                help_submenu.append(&PredefinedMenuItem::separator(handle)?)?;
-                help_submenu.append(&MenuItem::with_id(
-                    handle,
-                    "open_log_dir",
-                    text.help_open_logs,
-                    true,
-                    None::<&str>,
-                )?)?;
-                help_submenu.append(&MenuItem::with_id(
-                    handle,
-                    "open_data_dir",
-                    text.help_open_data,
-                    true,
-                    None::<&str>,
-                )?)?;
-                help_submenu.append(&MenuItem::with_id(
-                    handle,
-                    "restart_backend",
-                    text.help_restart_backend,
-                    true,
-                    None::<&str>,
-                )?)?;
-                help_submenu.append(&PredefinedMenuItem::separator(handle)?)?;
-                help_submenu.append(&MenuItem::with_id(
-                    handle,
-                    "open_docs",
-                    text.help_open_docs,
-                    true,
-                    None::<&str>,
-                )?)?;
-
-                // 关于(A): about dialog + quit.
-                let about_submenu = Submenu::with_id(handle, "about_menu", text.about_menu, true)?;
-                about_submenu.append(&MenuItem::with_id(
-                    handle,
-                    "about_app",
-                    text.about_app,
-                    true,
-                    None::<&str>,
-                )?)?;
-                about_submenu.append(&PredefinedMenuItem::separator(handle)?)?;
-                about_submenu.append(&MenuItem::with_id(
-                    handle,
-                    "quit_app",
-                    text.quit_app,
-                    true,
-                    Some(text.quit_app_accelerator),
-                )?)?;
-
-                Menu::with_items(
-                    handle,
-                    &[
-                        &edit_submenu,
-                        &window_submenu,
-                        &help_submenu,
-                        &about_submenu,
-                    ],
-                )
-            })();
-            match app_menu {
-                Ok(menu) => {
-                    // App-wide menu: `AppHandle::set_menu` takes the bare
-                    // `Menu` (not an `Option<Menu>`) and is the only variant
-                    // that works on macOS, where a menu cannot be attached to
-                    // a single window. Windows without an explicit menu — the
-                    // main window here — pick it up automatically.
-                    if let Err(e) = app_handle.set_menu(menu) {
-                        log::warn!("[menu] failed to attach menu: {}", e);
-                    }
-                }
-                Err(e) => log::warn!("[menu] failed to build menu: {}", e),
-            }
+            // Native menu bar removed: on Win10 its uxtheme-drawn light-gray
+            // background (#F0F0F0) clashed with the white webview page and
+            // could not be recoloured through Tauri. The actions it carried
+            // are now global shortcuts (Ctrl+Alt+*); see
+            // `register_shell_shortcuts`. Clipboard editing and window
+            // minimize/maximize remain available via the webview and the
+            // native window buttons respectively.
+            register_shell_shortcuts(&app_handle);
 
             // Restore the maximized state that was saved with the window state.
             // Doing it here rather than through the builder also avoids the
@@ -754,105 +748,6 @@ fn main() {
             notify_update_available,
             update_check_finished,
         ])
-        .on_menu_event(|app, event| {
-            match event.id().as_ref() {
-                "about_app" => {
-                    let text = shell_text();
-                    let about = fill(
-                        text.dialog_about_body,
-                        &[
-                            env!("APP_VERSION"),
-                            option_env!("GIT_COMMIT").unwrap_or("unknown"),
-                            option_env!("BUILD_TIME").unwrap_or("unknown"),
-                        ],
-                    );
-                    app.dialog()
-                        .message(about)
-                        .title(text.dialog_about_title)
-                        .buttons(MessageDialogButtons::Ok)
-                        .show(|_| {});
-                }
-                "check_updates" => {
-                    // The hidden window reports back through
-                    // `update_check_finished`, which shows the result dialog
-                    // because the manual flag is set.
-                    MANUAL_UPDATE_CHECK.store(true, std::sync::atomic::Ordering::SeqCst);
-                    if let Err(e) = spawn_update_check(app) {
-                        MANUAL_UPDATE_CHECK.store(false, std::sync::atomic::Ordering::SeqCst);
-                        log::warn!("[update] manual check failed to open window: {}", e);
-                        let text = shell_text();
-                        app.dialog()
-                            .message(text.dialog_check_spawn_failed)
-                            .title(text.dialog_check_updates_title)
-                            .buttons(MessageDialogButtons::Ok)
-                            .show(|_| {});
-                    }
-                }
-                "toggle_pin" => {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let pinned = !window.is_always_on_top().unwrap_or(false);
-                        if let Err(e) = window.set_always_on_top(pinned) {
-                            log::warn!("[menu] failed to toggle always-on-top: {}", e);
-                            return;
-                        }
-                        // Keep the checkmark in sync with the window state.
-                        // Bind the guard explicitly: `state.lock()` as an
-                        // if-let scrutinee extends its temporary past `state`'s
-                        // drop (E0597), and the codebase treats poisoning as
-                        // recoverable (see RESTART_GUARD).
-                        let state = app.state::<Mutex<Option<CheckMenuItem<tauri::Wry>>>>();
-                        let guard = match state.lock() {
-                            Ok(guard) => guard,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        if let Some(item) = guard.as_ref() {
-                            let _ = item.set_checked(pinned);
-                        }
-                    }
-                }
-                "reload_page" => {
-                    if let Some(window) = app.get_webview_window("main") {
-                        if let Err(e) = window.eval("location.reload()") {
-                            log::warn!("[menu] failed to reload page: {}", e);
-                        }
-                    }
-                }
-                "open_log_dir" | "open_data_dir" => {
-                    let dir = if event.id().as_ref() == "open_log_dir" {
-                        app.path().app_log_dir()
-                    } else {
-                        app.path().app_data_dir()
-                    };
-                    match dir {
-                        Ok(dir) => {
-                            // The log dir may not exist yet on a fresh install;
-                            // opening a missing folder would silently no-op.
-                            if let Err(e) = std::fs::create_dir_all(&dir) {
-                                log::warn!("[menu] failed to create {:?}: {}", dir, e);
-                            }
-                            if let Err(e) = open::that(&dir) {
-                                log::warn!("[menu] failed to open {:?}: {}", dir, e);
-                            }
-                        }
-                        Err(e) => log::warn!("[menu] failed to resolve directory: {}", e),
-                    }
-                }
-                "restart_backend" => trigger_backend_restart(app),
-                "open_docs" => {
-                    if let Err(e) = open::that("https://magictech.cc/docs.html") {
-                        log::warn!("[menu] failed to open docs: {}", e);
-                    }
-                }
-                "quit_app" => {
-                    // Same path as closing the main window: persist geometry
-                    // first (the menu path skips CloseRequested), then stop the
-                    // backend off the UI thread and exit once it is gone.
-                    save_window_state(app);
-                    shutdown_and_exit(app);
-                }
-                _ => {}
-            }
-        })
         .on_window_event(|window, event| {
             let app_handle = window.app_handle().clone();
             // Auxiliary windows (the hidden update-check webview) neither own

@@ -340,7 +340,7 @@ no extra dependencies:
 4. Once the user dismisses that dialog (either button), the shell records the
    `(current -> latest)` pair in `update-notice.json` under the app data dir,
    and the automatic launch-time check stays silent for that pair — no popup on
-   every start. The manual 检查更新 menu entry always prompts regardless, and
+   every start. The manual check (`Ctrl+Alt+U`) always prompts regardless, and
    the record stops matching (so prompts resume) after the app is upgraded or
    an even newer release ships.
 
@@ -350,15 +350,29 @@ within the first second, which would cut a splash-page fetch short. The check
 therefore never delays startup and still runs to completion on every launch; a
 20s lifetime bound closes the hidden window even when the network hangs.
 
-### Menu entry
+### Keyboard shortcuts
 
-The main window also carries a native **关于(A)** dropdown menu:
+On Windows 10 the native menu bar is drawn by uxtheme with a light-gray
+background (`#F0F0F0`) that clashes with the white webview page and cannot be
+recoloured through Tauri, so the menu bar was removed and replaced with
+**global shortcuts**:
 
-- **关于 Go Magic** — native dialog with version, git commit and build time
-- **检查更新...** — runs the same check on demand; unlike the automatic
-  launch-time check it always reports its result ("已是最新版本" / "检查失败" /
-  the update dialog)
-- **退出 Go Magic** (Alt+F4) — shuts the backend down and exits
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Alt+P` | Toggle always-on-top |
+| `Ctrl+Alt+R` | Reload page |
+| `Ctrl+Alt+U` | Check for updates (always reports the result) |
+| `Ctrl+Alt+I` | About Go Magic (version / git commit / build time) |
+| `Ctrl+Alt+L` | Open log directory |
+| `Ctrl+Alt+D` | Open data directory |
+| `Ctrl+Alt+B` | Restart backend service |
+| `Ctrl+Alt+H` | Open online documentation |
+
+Cut / copy / paste / select-all still use the standard webview shortcuts
+(`Ctrl+C/V/X/A`), minimize / maximize use the native window buttons, and
+quitting uses the window close button or `Alt+F4` (both shut the backend down
+first). Shortcut registration is best-effort: a combination already taken by
+another app is logged and skipped without blocking startup.
 
 ### Shipping an update
 
