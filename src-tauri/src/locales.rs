@@ -1,5 +1,5 @@
 //! Shell localization: every user-facing string the Tauri shell shows natively
-//! (menu bar items, native dialogs, startup error messages).
+//! (native dialogs, startup error messages).
 //!
 //! The web UI owns its own vue-i18n bundles (`web/src/locales`, following the
 //! user's in-app choice); the shell only needs this handful of strings and
@@ -13,30 +13,6 @@
 use std::sync::OnceLock;
 
 pub(crate) struct ShellText {
-    // 编辑(E) menu
-    pub(crate) edit_menu: &'static str,
-    pub(crate) edit_cut: &'static str,
-    pub(crate) edit_copy: &'static str,
-    pub(crate) edit_paste: &'static str,
-    pub(crate) edit_select_all: &'static str,
-    // 窗口(W) menu
-    pub(crate) window_menu: &'static str,
-    pub(crate) window_minimize: &'static str,
-    pub(crate) window_maximize: &'static str,
-    pub(crate) window_pin: &'static str,
-    pub(crate) window_reload: &'static str,
-    // 帮助(H) menu
-    pub(crate) help_menu: &'static str,
-    pub(crate) help_check_updates: &'static str,
-    pub(crate) help_open_logs: &'static str,
-    pub(crate) help_open_data: &'static str,
-    pub(crate) help_restart_backend: &'static str,
-    pub(crate) help_open_docs: &'static str,
-    // 关于(A) menu
-    pub(crate) about_menu: &'static str,
-    pub(crate) about_app: &'static str,
-    pub(crate) quit_app: &'static str,
-    pub(crate) quit_app_accelerator: &'static str,
     // Startup / runtime dialogs
     pub(crate) dialog_startup_error: &'static str,
     pub(crate) dialog_startup_failed: &'static str,
@@ -70,26 +46,6 @@ pub(crate) struct ShellText {
 }
 
 pub(crate) const ZH_TEXT: ShellText = ShellText {
-    edit_menu: "编辑(&E)",
-    edit_cut: "剪切(&T)",
-    edit_copy: "复制(&C)",
-    edit_paste: "粘贴(&P)",
-    edit_select_all: "全选(&A)",
-    window_menu: "窗口(&W)",
-    window_minimize: "最小化(&N)",
-    window_maximize: "最大化(&M)",
-    window_pin: "窗口置顶",
-    window_reload: "刷新页面(&R)",
-    help_menu: "帮助(&H)",
-    help_check_updates: "检查更新...",
-    help_open_logs: "打开日志目录",
-    help_open_data: "打开数据目录",
-    help_restart_backend: "重启后端服务",
-    help_open_docs: "使用文档",
-    about_menu: "关于(&A)",
-    about_app: "关于 Go Magic",
-    quit_app: "退出 Go Magic",
-    quit_app_accelerator: "Alt+F4",
     dialog_startup_error: "启动错误",
     dialog_startup_failed: "应用启动失败",
     dialog_resource_dir_error: "获取资源目录失败：{}",
@@ -117,26 +73,6 @@ pub(crate) const ZH_TEXT: ShellText = ShellText {
 };
 
 pub(crate) const EN_TEXT: ShellText = ShellText {
-    edit_menu: "&Edit",
-    edit_cut: "Cu&t",
-    edit_copy: "&Copy",
-    edit_paste: "&Paste",
-    edit_select_all: "Select &All",
-    window_menu: "&Window",
-    window_minimize: "&Minimize",
-    window_maximize: "Ma&ximize",
-    window_pin: "Always on Top",
-    window_reload: "&Refresh",
-    help_menu: "&Help",
-    help_check_updates: "Check for Updates...",
-    help_open_logs: "Open Log Folder",
-    help_open_data: "Open Data Folder",
-    help_restart_backend: "Restart Backend Service",
-    help_open_docs: "Documentation",
-    about_menu: "&About",
-    about_app: "About Go Magic",
-    quit_app: "Exit Go Magic",
-    quit_app_accelerator: "Alt+F4",
     dialog_startup_error: "Startup Error",
     dialog_startup_failed: "Application Startup Failed",
     dialog_resource_dir_error: "Failed to get the resource directory: {}",
@@ -218,30 +154,10 @@ mod tests {
 
     #[test]
     fn shell_text_tables_cover_every_field() {
-        // A missing (empty) field in either table silently renders blank menus
-        // and dialogs, so assert the non-empty invariant for all of them.
+        // A missing (empty) field in either table silently renders blank
+        // dialogs, so assert the non-empty invariant for all of them.
         let tables: [&ShellText; 2] = [&ZH_TEXT, &EN_TEXT];
         for table in tables {
-            assert!(!table.edit_menu.is_empty());
-            assert!(!table.edit_cut.is_empty());
-            assert!(!table.edit_copy.is_empty());
-            assert!(!table.edit_paste.is_empty());
-            assert!(!table.edit_select_all.is_empty());
-            assert!(!table.window_menu.is_empty());
-            assert!(!table.window_minimize.is_empty());
-            assert!(!table.window_maximize.is_empty());
-            assert!(!table.window_pin.is_empty());
-            assert!(!table.window_reload.is_empty());
-            assert!(!table.help_menu.is_empty());
-            assert!(!table.help_check_updates.is_empty());
-            assert!(!table.help_open_logs.is_empty());
-            assert!(!table.help_open_data.is_empty());
-            assert!(!table.help_restart_backend.is_empty());
-            assert!(!table.help_open_docs.is_empty());
-            assert!(!table.about_menu.is_empty());
-            assert!(!table.about_app.is_empty());
-            assert!(!table.quit_app.is_empty());
-            assert!(!table.quit_app_accelerator.is_empty());
             assert!(!table.dialog_startup_error.is_empty());
             assert!(!table.dialog_startup_failed.is_empty());
             assert!(!table.dialog_resource_dir_error.is_empty());
