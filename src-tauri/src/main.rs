@@ -21,9 +21,7 @@ use std::sync::Mutex;
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
-use tauri_plugin_global_shortcut::{
-    GlobalShortcutExt, Shortcut, ShortcutState,
-};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 mod backend;
 mod locales;
@@ -165,13 +163,16 @@ fn register_shell_shortcuts(app: &AppHandle) {
 
     for (combo, action) in bindings {
         let action = action.to_string();
-        if let Err(e) = app.global_shortcut().on_shortcut(combo, move |app, _: &Shortcut, event| {
-            // Global shortcuts fire on both key-down and key-up; act only on
-            // key-down so a single press never runs the action twice.
-            if matches!(event.state, ShortcutState::Pressed) {
-                handle_shell_action(app, &action);
-            }
-        }) {
+        if let Err(e) = app
+            .global_shortcut()
+            .on_shortcut(combo, move |app, _: &Shortcut, event| {
+                // Global shortcuts fire on both key-down and key-up; act only on
+                // key-down so a single press never runs the action twice.
+                if matches!(event.state, ShortcutState::Pressed) {
+                    handle_shell_action(app, &action);
+                }
+            })
+        {
             log::warn!("[shortcut] failed to register {}: {}", combo, e);
         }
     }
