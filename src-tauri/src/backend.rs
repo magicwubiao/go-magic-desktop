@@ -78,18 +78,6 @@ pub(crate) static RESTART_GUARD: Mutex<()> = Mutex::new(());
 // Windows: orphan protection
 // --------------------------------------------------------------------------
 
-/// Job Object handles for every backend spawned during this run.
-///
-/// The handles are deliberately never closed by us: `KILL_ON_JOB_CLOSE`
-/// terminates the backend the moment *all* handles to its job are gone, and
-/// holding exactly one handle per backend means the OS closes them when the
-/// shell exits — gracefully or by being killed. That turns "the shell died
-/// and took nothing with it" into an OS-guaranteed cleanup: a crash, an End
-/// Task in Task Manager, a WebView2 hang killed by the user, all of it now
-/// reaps `go-magic.exe` and everything it spawned.
-#[cfg(target_os = "windows")]
-static BACKEND_JOB_HANDLES: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-
 /// Assigns the freshly spawned backend to a Windows Job Object whose only
 /// limit is [`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`].
 ///
@@ -108,23 +96,19 @@ static BACKEND_JOB_HANDLES: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 /// the graceful path; the job is the safety net behind it.
 #[cfg(target_os = "windows")]
 fn attach_job_object(child: &Child) {
-    match attach_job_object_inner(child) {
-        Ok(handle) => match BACKEND_JOB_HANDLES.lock() {
-            Ok(mut handles) => handles.push(handle),
-            Err(poisoned) => {
-                // Still safe: we simply do not record the handle, and the
-                // leaked handle keeps protecting this one child.
-                poisoned.into_inner().push(handle);
-            }
-        },
-        Err(msg) => log::warn!("[backend] could not attach the job object: {}", msg),
+    if let Err(msg) = attach_job_object_inner(child) {
+        log::warn!("[backend] could not attach the job object: {}", msg);
     }
 }
 
 /// Creates the job, sets the kill-on-close limit and assigns the child.
-/// Returns the job handle the caller must keep open for the child's lifetime.
+///
+/// The job handle is deliberately leaked (never closed by us): the OS closes
+/// it when the shell exits, and *that* is the trigger that kills the backend.
+/// Tracking the handle in a static would need a pointer newtype to satisfy
+/// the `Send` bound — for no practical benefit.
 #[cfg(target_os = "windows")]
-fn attach_job_object_inner(child: &Child) -> Result<isize, String> {
+fn attach_job_object_inner(child: &Child) -> Result<(), String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::JobObjects::{
@@ -135,7 +119,7 @@ fn attach_job_object_inner(child: &Child) -> Result<isize, String> {
 
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job == INVALID_HANDLE_VALUE || job == 0 {
+        if job.is_null() || job == INVALID_HANDLE_VALUE {
             return Err("CreateJobObjectW failed".to_string());
         }
 
@@ -153,14 +137,15 @@ fn attach_job_object_inner(child: &Child) -> Result<isize, String> {
             return Err("SetInformationJobObject failed".to_string());
         }
 
-        let child_handle = child.as_raw_handle() as isize;
-        if AssignProcessToJobObject(job, child_handle) == 0 {
+        // RawHandle and HANDLE are both `*mut c_void` in windows-sys 0.59:
+        // no cast needed.
+        if AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
             let _ = CloseHandle(job);
             return Err("AssignProcessToJobObject failed".to_string());
         }
 
         log::info!("[backend] child assigned to a kill-on-close job object");
-        Ok(job)
+        Ok(())
     }
 }
 
@@ -184,8 +169,7 @@ pub(crate) fn kill_stale_bundled_backends(resource_dir: &std::path::Path) {
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
 
     const IMAGE_NAME: &str = "go-magic.exe";
@@ -200,7 +184,7 @@ pub(crate) fn kill_stale_bundled_backends(resource_dir: &std::path::Path) {
 
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE || snapshot == 0 {
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
             log::warn!("[backend] could not snapshot processes for stale-backend cleanup");
             return;
         }
@@ -230,7 +214,7 @@ pub(crate) fn kill_stale_bundled_backends(resource_dir: &std::path::Path) {
                             0,
                             pid,
                         );
-                        if handle != 0 && handle != INVALID_HANDLE_VALUE {
+                        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
                             if TerminateProcess(handle, 1) != 0 {
                                 log::info!(
                                     "[backend] terminated stale backend PID {} ({})",
@@ -273,7 +257,7 @@ pub(crate) fn kill_stale_bundled_backends(resource_dir: &std::path::Path) {
         };
 
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return None;
         }
 
@@ -1048,12 +1032,12 @@ pub(crate) fn stop_backend() {
 pub(crate) fn shutdown_and_exit(app_handle: &AppHandle) {
     BACKEND_SHUTTING_DOWN.store(true, Ordering::SeqCst);
 
-    let app_handle = app_handle.clone();
+    let shutdown_handle = app_handle.clone();
     thread::spawn(move || {
         stop_backend();
         // Safe from any thread: exit posts to the main event loop, which is
         // idle by now (the window is hidden, no close is pending anymore).
-        app_handle.exit(0);
+        shutdown_handle.exit(0);
     });
 
     let watchdog_handle = app_handle.clone();
