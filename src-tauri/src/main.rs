@@ -767,12 +767,27 @@ fn main() {
                 return;
             }
             match event {
-                tauri::WindowEvent::CloseRequested { .. } => {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    // The shutdown runs on a background thread (see below), so
+                    // the window must NOT be allowed to close here: closing the
+                    // last window makes Tauri exit the whole process by
+                    // default, and that exit can win the race against the
+                    // shutdown thread — killing it before `taskkill /T /F` had
+                    // a chance to run. That race is exactly why on some
+                    // machines (Win10 was the report) a perfectly normal close
+                    // still left an orphaned `go-magic.exe` holding port 5000,
+                    // which then pushed the next launch onto a different port
+                    // and — the webview's localStorage being per-origin —
+                    // silently dropped the saved login token.
+                    //
+                    // So: refuse the close, hide the window for instant visual
+                    // feedback, and let `shutdown_and_exit` post the real exit
+                    // once the backend is confirmed dead.
+                    api.prevent_close();
                     save_window_state(&app_handle);
-                    // Sets the shutdown flag first, then stops the backend on a
-                    // background thread and exits once it is gone — so the
-                    // supervisor cannot restart the backend mid-exit, and the
-                    // UI never freezes on the up-to-10s grace/force/reap path.
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.hide();
+                    }
                     shutdown_and_exit(&app_handle);
                 }
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {

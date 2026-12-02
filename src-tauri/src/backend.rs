@@ -61,6 +61,11 @@ pub(crate) const BACKEND_STDERR_TAIL_LINES: usize = 20;
 const PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Poll interval for [`wait_for_port_release`].
 const PORT_RELEASE_POLL: Duration = Duration::from_millis(50);
+/// Hard ceiling for the whole quit sequence. Normal exits finish in well
+/// under a second (`taskkill` + reap); if `stop_backend` is somehow still
+/// running this long, the app exits anyway and the job object lets the OS
+/// clean up whatever is left of the backend.
+const BACKEND_EXIT_WATCHDOG: Duration = Duration::from_secs(15);
 
 /// Set once the app is going away. The supervisor must never resurrect a
 /// backend that was stopped on purpose.
@@ -264,7 +269,7 @@ pub(crate) fn kill_stale_bundled_backends(resource_dir: &std::path::Path) {
     /// Resolves a PID to its full executable path, or `None` when the process
     /// cannot be queried (e.g. it runs elevated or has already exited).
     unsafe fn query_image_path(pid: u32, capacity: usize) -> Option<String> {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
         };
@@ -1025,11 +1030,23 @@ pub(crate) fn stop_backend() {
 
 /// Stops the backend because the app is going away, then exits the app.
 ///
+/// Called from the `CloseRequested` handler, which has already hidden the
+/// window and refused the actual close: the default "last window closed →
+/// process exit" path used to race against this thread and could kill it
+/// before `taskkill` ran, leaving an orphaned backend behind (that was the
+/// Win10 "close leaves the service running" report).
+///
 /// The whole thing runs on a background thread: `stop_backend` can block for
 /// up to 2×[`BACKEND_STOP_TIMEOUT`] (grace period + zombie reaping), and doing
 /// that on the main thread froze the UI for the entire quit. The flag is set
 /// *before* the thread spawns so the supervisor can never interpret the
 /// intentional kill as a crash.
+///
+/// A watchdog thread is the backstop against `stop_backend` somehow never
+/// returning (e.g. an unkillable child in the final `wait()`): after
+/// [`BACKEND_EXIT_WATCHDOG`] the app exits anyway. With the kill-on-close job
+/// object in place the OS then reaps the backend even in that pathological
+/// case, so exiting without confirmation is safe.
 pub(crate) fn shutdown_and_exit(app_handle: &AppHandle) {
     BACKEND_SHUTTING_DOWN.store(true, Ordering::SeqCst);
 
@@ -1037,8 +1054,14 @@ pub(crate) fn shutdown_and_exit(app_handle: &AppHandle) {
     thread::spawn(move || {
         stop_backend();
         // Safe from any thread: exit posts to the main event loop, which is
-        // idle by now (the window is already closing / menu was handled).
+        // idle by now (the window is hidden, no close is pending anymore).
         app_handle.exit(0);
+    });
+
+    let watchdog_handle = app_handle.clone();
+    thread::spawn(move || {
+        thread::sleep(BACKEND_EXIT_WATCHDOG);
+        watchdog_handle.exit(0);
     });
 }
 
