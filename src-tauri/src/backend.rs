@@ -128,9 +128,9 @@ fn attach_job_object_inner(child: &Child) -> Result<isize, String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JobObjectExtendedLimitInformation,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     unsafe {
@@ -222,9 +222,7 @@ pub(crate) fn kill_stale_bundled_backends(resource_dir: &std::path::Path) {
                 let pid = entry.th32ProcessID;
 
                 if let Some(path) = query_image_path(pid, PATH_CAPACITY) {
-                    let path_lower = path
-                        .trim_end_matches(['\\', '/'])
-                        .to_lowercase();
+                    let path_lower = path.trim_end_matches(['\\', '/']).to_lowercase();
 
                     if path_lower.starts_with(&prefix) {
                         let handle = OpenProcess(
