@@ -303,6 +303,44 @@ fn parse_status_code_reads_the_code() {
     );
 }
 
+/// The 7-day launch-check throttle must let a fresh install check, hold during
+/// the interval, and re-arm once the interval has elapsed.
+#[test]
+fn automatic_check_due_respects_the_interval() {
+    let interval = 7 * 24 * 60 * 60;
+    let now = 1_700_000_000_i64;
+
+    // No persisted state (fresh install / corrupt file) → check.
+    assert!(automatic_check_due(None, now, interval));
+    // Just checked, and one second before the window closes → no check.
+    assert!(!automatic_check_due(Some(now), now, interval));
+    assert!(!automatic_check_due(
+        Some(now - interval + 1),
+        now,
+        interval
+    ));
+    // Exactly at the boundary and beyond → check.
+    assert!(automatic_check_due(Some(now - interval), now, interval));
+    assert!(automatic_check_due(Some(now - interval - 1), now, interval));
+}
+
+/// A backwards system-clock change must never stall automatic checks forever.
+#[test]
+fn automatic_check_due_recovers_from_clock_skew() {
+    let interval = 7 * 24 * 60 * 60;
+    let now = 1_700_000_000_i64;
+
+    // Clock jumped backwards relative to the recorded check → check.
+    assert!(automatic_check_due(Some(now + 1), now, interval));
+    assert!(automatic_check_due(
+        Some(now + 10 * interval),
+        now,
+        interval
+    ));
+    // Absurd timestamps from a tampered state file must not panic (saturating).
+    assert!(automatic_check_due(Some(i64::MIN), now, interval));
+}
+
 #[test]
 fn parse_status_code_rejects_everything_else() {
     // A port held by something that is not our backend must read as unhealthy.

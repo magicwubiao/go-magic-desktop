@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::webview::WebviewWindowBuilder;
 use tauri::{AppHandle, Manager, WebviewUrl};
@@ -21,6 +21,12 @@ use crate::locales::{fill, shell_text};
 /// fetch — the page's own fetch timeout is 8s — can never leak a hidden
 /// webview for the whole session.
 const UPDATE_CHECK_MAX_LIFETIME: Duration = Duration::from_secs(20);
+/// Minimum gap between two automatic (launch-time) update checks.
+///
+/// Running the check on every launch was too chatty. Only the automatic launch
+/// check is throttled — the manual 检查更新 menu item always runs — and the
+/// timestamp of a successful check is persisted so the gap survives restarts.
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Release notes longer than this are cut off in the update dialog. A long
 /// release body would otherwise render a dialog taller than the screen.
 const UPDATE_NOTES_MAX_CHARS: usize = 600;
@@ -116,6 +122,104 @@ fn save_deferred_notice(app_handle: &AppHandle, deferred: &DeferredUpdateNotice)
         }
         Err(e) => log::warn!("[update] could not serialize deferral: {}", e),
     }
+}
+
+/// Persisted marker for the last *successful* automatic update check.
+///
+/// Only automatic launch-time checks are throttled; a manual check (and a
+/// failed automatic check) never lands here, so a user who asks for a check
+/// always gets one and a flaky network is retried on the next launch.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UpdateCheckState {
+    /// Unix seconds (UTC) of the last settled automatic check.
+    last_check_ts: i64,
+}
+
+/// Path of the update-check throttle record (next to the deferral record).
+fn update_check_state_path(app_handle: &AppHandle) -> Option<PathBuf> {
+    app_handle
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("update-check-state.json"))
+}
+
+/// Loads the last automatic-check timestamp; a missing or corrupt file means
+/// "never checked", which lets the very next launch run the check.
+fn load_update_check_state(app_handle: &AppHandle) -> Option<UpdateCheckState> {
+    let path = update_check_state_path(app_handle)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str(&raw) {
+        Ok(state) => Some(state),
+        Err(e) => {
+            log::warn!("[update] ignoring corrupt update-check-state.json: {}", e);
+            None
+        }
+    }
+}
+
+/// Persists the current time as the last automatic check, best-effort (a
+/// failure only means the check may run again sooner, which is harmless).
+/// Uses an atomic tmp-file + rename so a crash cannot leave a truncated JSON.
+fn record_automatic_check(app_handle: &AppHandle) {
+    let Some(path) = update_check_state_path(app_handle) else {
+        return;
+    };
+    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => {
+            log::warn!("[update] system clock is before the unix epoch: {}", e);
+            return;
+        }
+    };
+    let state = UpdateCheckState { last_check_ts: now };
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            log::warn!("[update] could not create {}: {}", dir.display(), e);
+            return;
+        }
+    }
+    match serde_json::to_string_pretty(&state) {
+        Ok(json) => {
+            let tmp = path.with_extension("json.tmp");
+            let result =
+                std::fs::write(&tmp, json + "\n").and_then(|_| std::fs::rename(&tmp, &path));
+            if let Err(e) = result {
+                log::warn!("[update] could not write {}: {}", path.display(), e);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        Err(e) => log::warn!("[update] could not serialize check state: {}", e),
+    }
+}
+
+/// Pure throttle decision: is an automatic check due now?
+///
+/// - `None` (no state / corrupt file) → check.
+/// - Clock moved backwards after the last check (`now < last`) → check, so a
+///   system clock change cannot stall checks forever.
+/// - Otherwise, due once `interval_secs` have elapsed.
+pub(crate) fn automatic_check_due(
+    last_check_ts: Option<i64>,
+    now_ts: i64,
+    interval_secs: i64,
+) -> bool {
+    match last_check_ts {
+        None => true,
+        Some(last) if now_ts < last => true,
+        Some(last) => now_ts.saturating_sub(last) >= interval_secs,
+    }
+}
+
+/// Whether the automatic launch-time check should run, reading the persisted
+/// state. Manual checks bypass this entirely (see `handle_shell_action`).
+pub(crate) fn launch_check_due(app_handle: &AppHandle) -> bool {
+    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(_) => return true,
+    };
+    let last = load_update_check_state(app_handle).map(|s| s.last_check_ts);
+    automatic_check_due(last, now, UPDATE_CHECK_INTERVAL.as_secs() as i64)
 }
 
 /// The only destination the update dialog may open in the system browser: the
@@ -250,6 +354,13 @@ pub(crate) fn update_check_finished(app_handle: AppHandle, status: String) {
 
     if let Some(window) = app_handle.get_webview_window("update-check") {
         let _ = window.close();
+    }
+
+    // Only a settled automatic check starts the 7-day window. A manual check
+    // must not touch it (the user asked explicitly), and a failed check must
+    // not burn the window either — retry it on the next launch.
+    if !manual && status != "error" {
+        record_automatic_check(&app_handle);
     }
 
     if !manual {

@@ -329,8 +329,12 @@ Bundle-time metadata (`APP_VERSION`, `GIT_COMMIT`, `GIT_BRANCH`, `BUILD_TIME`,
 The app ships a lightweight "check & prompt" update flow — no in-place updater,
 no extra dependencies:
 
-1. On every launch the shell opens a **hidden window** (`update-check`) that
-   loads `src-tauri/splash/update-check.html`.
+1. At most once every **7 days** the shell opens a **hidden window**
+   (`update-check`) that loads `src-tauri/splash/update-check.html`. The launch
+   check is throttled: a successful automatic check stamps
+   `update-check-state.json` in the app data dir, and later launches within the
+   7-day window skip it. A failed check is not stamped, so it is retried on the
+   next launch; the manual check (`Ctrl+Alt+U`) is never throttled.
 2. The page fetches the update manifest from several sources in parallel — the
    GitHub Releases API (authoritative, never cached) plus `latest.json` on
    `master` via jsDelivr/Raw (fast in mainland China) — and takes the **highest**
@@ -347,7 +351,7 @@ no extra dependencies:
 A hidden window is used instead of the splash page because on warm starts the
 backend binds its port almost immediately and the main window navigates away
 within the first second, which would cut a splash-page fetch short. The check
-therefore never delays startup and still runs to completion on every launch; a
+therefore never delays startup and still runs to completion when scheduled; a
 20s lifetime bound closes the hidden window even when the network hangs.
 
 ### Keyboard shortcuts

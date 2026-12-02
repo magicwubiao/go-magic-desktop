@@ -741,12 +741,18 @@ fn main() {
             // health-check thread navigates the main window away within the
             // first second, which would cut any in-flight splash-page fetch
             // short. This window is invisible and independent of the main
-            // window's navigation, so the check runs to completion on every
-            // launch without delaying startup.
+            // window's navigation, so the check runs to completion without
+            // delaying startup.
             // Launch-time update check: best-effort by design — a failure here
-            // must never block the app from starting.
-            if let Err(e) = spawn_update_check(&app_handle) {
-                log::warn!("[update] could not open the update-check window: {}", e);
+            // must never block the app from starting. Throttled to one automatic
+            // check per UPDATE_CHECK_INTERVAL; the manual 检查更新 action is not
+            // throttled and always runs.
+            if launch_check_due(&app_handle) {
+                if let Err(e) = spawn_update_check(&app_handle) {
+                    log::warn!("[update] could not open the update-check window: {}", e);
+                }
+            } else {
+                log::info!("[update] launch check skipped: within the 7-day interval");
             }
 
             Ok(())
