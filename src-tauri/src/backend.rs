@@ -70,6 +70,224 @@ pub(crate) static BACKEND_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 pub(crate) static RESTART_GUARD: Mutex<()> = Mutex::new(());
 
 // --------------------------------------------------------------------------
+// Windows: orphan protection
+// --------------------------------------------------------------------------
+
+/// Job Object handles for every backend spawned during this run.
+///
+/// The handles are deliberately never closed by us: `KILL_ON_JOB_CLOSE`
+/// terminates the backend the moment *all* handles to its job are gone, and
+/// holding exactly one handle per backend means the OS closes them when the
+/// shell exits — gracefully or by being killed. That turns "the shell died
+/// and took nothing with it" into an OS-guaranteed cleanup: a crash, an End
+/// Task in Task Manager, a WebView2 hang killed by the user, all of it now
+/// reaps `go-magic.exe` and everything it spawned.
+#[cfg(target_os = "windows")]
+static BACKEND_JOB_HANDLES: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+/// Assigns the freshly spawned backend to a Windows Job Object whose only
+/// limit is [`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`].
+///
+/// Why this matters: the graceful close path (`CloseRequested` →
+/// `stop_backend`) already kills the child reliably. What it cannot cover is
+/// the shell itself dying for any other reason — a panic outside the exit
+/// path, the updater, the user killing a hung shell via Task Manager. Until
+/// the job object was added, the backend survived all of those as an orphan,
+/// kept holding its port, and the next launch had to pick a different one.
+/// That port drift changed the webview's origin, and the saved auth token
+/// (a localStorage entry scoped to `127.0.0.1:<port>`) went missing with it —
+/// which is why every relaunch after an unclean exit demanded a fresh login.
+///
+/// Processes spawned by the backend inherit the job, so the whole tree is
+/// covered. `stop_backend`'s explicit `taskkill /T /F` still runs first on
+/// the graceful path; the job is the safety net behind it.
+#[cfg(target_os = "windows")]
+fn attach_job_object(child: &Child) {
+    match attach_job_object_inner(child) {
+        Ok(handle) => match BACKEND_JOB_HANDLES.lock() {
+            Ok(mut handles) => handles.push(handle),
+            Err(poisoned) => {
+                // Still safe: we simply do not record the handle, and the
+                // leaked handle keeps protecting this one child.
+                poisoned.into_inner().push(handle);
+            }
+        },
+        Err(msg) => log::warn!("[backend] could not attach the job object: {}", msg),
+    }
+}
+
+/// Creates the job, sets the kill-on-close limit and assigns the child.
+/// Returns the job handle the caller must keep open for the child's lifetime.
+#[cfg(target_os = "windows")]
+fn attach_job_object_inner(child: &Child) -> Result<isize, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JobObjectExtendedLimitInformation,
+    };
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job == INVALID_HANDLE_VALUE || job == 0 {
+            return Err("CreateJobObjectW failed".to_string());
+        }
+
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &mut info as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            let _ = CloseHandle(job);
+            return Err("SetInformationJobObject failed".to_string());
+        }
+
+        let child_handle = child.as_raw_handle() as isize;
+        if AssignProcessToJobObject(job, child_handle) == 0 {
+            let _ = CloseHandle(job);
+            return Err("AssignProcessToJobObject failed".to_string());
+        }
+
+        log::info!("[backend] child assigned to a kill-on-close job object");
+        Ok(job)
+    }
+}
+
+/// Terminates leftover bundled `go-magic.exe` processes before spawning a new
+/// backend.
+///
+/// The job object above prevents *future* orphans; this cleans up the ones a
+/// previous version already left behind (they hold the preferred port and
+/// would push every subsequent launch onto a drifting port). Only processes
+/// whose executable lives inside the app's own resource directory are
+/// targeted: a `magic server` the user runs from elsewhere — a dev build, a
+/// server install — is never touched.
+///
+/// Best-effort by design: anything that fails to open, query or terminate is
+/// logged and skipped, so a permissions quirk can never block startup.
+#[cfg(target_os = "windows")]
+pub(crate) fn kill_stale_bundled_backends(resource_dir: &std::path::Path) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    const IMAGE_NAME: &str = "go-magic.exe";
+    /// Wide buffer for the full image path; 1024 UTF-16 units is far beyond
+    /// any realistic install path length.
+    const PATH_CAPACITY: usize = 1024;
+
+    let prefix = resource_dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot == 0 {
+            log::warn!("[backend] could not snapshot processes for stale-backend cleanup");
+            return;
+        }
+
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        if Process32FirstW(snapshot, &mut entry) == 0 {
+            let _ = CloseHandle(snapshot);
+            return;
+        }
+
+        loop {
+            let name = String::from_utf16_lossy(
+                &entry.szExeFile[..entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)],
+            );
+
+            if name.eq_ignore_ascii_case(IMAGE_NAME) {
+                let pid = entry.th32ProcessID;
+
+                if let Some(path) = query_image_path(pid, PATH_CAPACITY) {
+                    let path_lower = path
+                        .trim_end_matches(['\\', '/'])
+                        .to_lowercase();
+
+                    if path_lower.starts_with(&prefix) {
+                        let handle = OpenProcess(
+                            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                            0,
+                            pid,
+                        );
+                        if handle != 0 && handle != INVALID_HANDLE_VALUE {
+                            if TerminateProcess(handle, 1) != 0 {
+                                log::info!(
+                                    "[backend] terminated stale backend PID {} ({})",
+                                    pid,
+                                    path
+                                );
+                            } else {
+                                log::warn!(
+                                    "[backend] could not terminate stale backend PID {}: {}",
+                                    pid,
+                                    std::io::Error::last_os_error()
+                                );
+                            }
+                            let _ = CloseHandle(handle);
+                        } else {
+                            log::warn!(
+                                "[backend] stale backend PID {} found at {} but could not be opened",
+                                pid,
+                                path
+                            );
+                        }
+                    }
+                }
+            }
+
+            if Process32NextW(snapshot, &mut entry) == 0 {
+                break;
+            }
+        }
+
+        let _ = CloseHandle(snapshot);
+    }
+
+    /// Resolves a PID to its full executable path, or `None` when the process
+    /// cannot be queried (e.g. it runs elevated or has already exited).
+    unsafe fn query_image_path(pid: u32, capacity: usize) -> Option<String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+
+        let mut buf = vec![0u16; capacity];
+        let mut len = capacity as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        let _ = CloseHandle(handle);
+
+        if ok == 0 || len == 0 {
+            return None;
+        }
+
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+// --------------------------------------------------------------------------
 // Process Bookkeeping
 // --------------------------------------------------------------------------
 
@@ -676,6 +894,12 @@ pub(crate) fn spawn_backend(resource_dir: &std::path::Path) -> Result<(Child, u1
         port,
         backend_path.display()
     );
+
+    // Windows: put the child into a kill-on-close Job Object so it can never
+    // outlive the shell — even when the shell dies without running
+    // `stop_backend` (crash, End Task, updater). See `attach_job_object`.
+    #[cfg(target_os = "windows")]
+    attach_job_object(&child);
 
     #[cfg(debug_assertions)]
     println!("Backend process spawned, PID: {:?}", child.id());

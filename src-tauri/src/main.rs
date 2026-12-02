@@ -438,6 +438,17 @@ fn main() {
             #[cfg(debug_assertions)]
             println!("Resource directory: {:?}", resource_dir);
 
+            // Windows: clean up `go-magic.exe` leftovers from a previous run
+            // BEFORE picking a port. A stale backend holds the preferred port
+            // (5000), which forces this launch onto another one — and the
+            // changed origin wipes the webview's localStorage, i.e. the saved
+            // auth token, forcing the user through the login page again. New
+            // leftovers are already impossible thanks to the kill-on-close
+            // job object in `attach_job_object`; this is the one-time cleanup
+            // for ones created before that fix shipped.
+            #[cfg(target_os = "windows")]
+            kill_stale_bundled_backends(&resource_dir);
+
             // Spawning is cheap, so do it up front and create the window right
             // after. The health check runs on a background thread: previously the
             // whole setup callback blocked on it for up to 60s, during which no
