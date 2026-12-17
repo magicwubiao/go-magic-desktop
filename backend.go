@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,10 +25,11 @@ import (
 //
 // 设计对齐原 Tauri 外壳的核心语义，但用纯 Go 实现：
 //   - 端口探测：优先 5000/5001/5002，否则 49152+ 随机高位端口
-//   - 启动命令：<backend> server --port <port>，并设 GOMAGIC_PORT 环境变量
-//   - 健康检查：GET /health，2xx 视为就绪
+//   - 启动命令：<backend> server --port <port> --host <host>（默认仅回环 127.0.0.1）
+//   - 健康检查：GET /api/health，2xx 且 status=="healthy" 视为就绪
 //   - 持续读取 stdout/stderr，避免管道写满导致后端阻塞
-//   - 优雅停止：先发信号，超时再强杀整个进程树
+//   - 优雅停止：关闭 stdin 管道通知后端退出（后端监视 stdin EOF），
+//     超时再发信号/强杀整个进程树；外壳崩溃时管道随之关闭，后端自行退出
 //   - Windows：CREATE_NO_WINDOW 隐藏控制台；Unix：独立进程组便于整树终止
 //   - supervised 重启：后端意外退出时按指数退避自动拉起
 //
@@ -44,6 +46,12 @@ const (
 	stopGracePeriod    = 3 * time.Second
 	maxRestartTries    = 5
 	maxBackendLine     = 64 * 1024
+
+	// defaultBindHost 让后端默认只监听回环地址，不向局域网暴露服务；
+	// 需要手机扫码等局域网接入时可用 GOMAGIC_BIND_HOST=0.0.0.0 覆盖。
+	defaultBindHost = "127.0.0.1"
+	// exitOnStdinEOFEnv 告诉后端：stdin 读到 EOF 时优雅退出（由外壳关闭管道触发）。
+	exitOnStdinEOFEnv = "GOMAGIC_EXIT_ON_STDIN_EOF"
 )
 
 // healthTimeout 是单次启动等待就绪的上限；声明为 var 便于测试缩短。
@@ -89,8 +97,15 @@ type BackendManager struct {
 
 	// backendPath 可在构造时指定；为空时自动查找。
 	backendPath string
-	// resourceDir 用于定位后端与设置工作目录。
+	// resourceDir 用于定位后端。
 	resourceDir string
+	// workDir 是后端子进程的工作目录（可写的用户数据目录）；为空则继承当前进程。
+	workDir string
+	// bindHost 是传给后端的监听地址。
+	bindHost string
+	// stdin 是后端子进程标准输入的写端：关闭即通知后端优雅退出；
+	// 外壳异常退出时 OS 也会关闭它，后端据此自行退出。
+	stdin io.WriteCloser
 
 	// restartReq 由外部（快捷键）发送重启请求，仅由监督循环消费。
 	restartReq chan restartRequest
@@ -108,9 +123,25 @@ func NewBackendManager(backendPath, resourceDir string) *BackendManager {
 	return &BackendManager{
 		backendPath: backendPath,
 		resourceDir: resourceDir,
+		bindHost:    resolveBindHost(),
 		restartReq:  make(chan restartRequest),
 		done:        make(chan struct{}),
 	}
+}
+
+// resolveBindHost 返回后端监听地址：GOMAGIC_BIND_HOST 覆盖，否则仅回环。
+func resolveBindHost() string {
+	if h := strings.TrimSpace(os.Getenv("GOMAGIC_BIND_HOST")); h != "" {
+		return h
+	}
+	return defaultBindHost
+}
+
+// SetWorkDir 设置后端子进程的工作目录。
+func (m *BackendManager) SetWorkDir(dir string) {
+	m.mu.Lock()
+	m.workDir = dir
+	m.mu.Unlock()
 }
 
 // Done 返回监督循环退出时关闭的通道。
@@ -145,7 +176,8 @@ func backendBinaryName() string {
 
 // findBackendPath 按优先级查找后端可执行文件：
 // 显式路径 -> mygo 资源目录（打包后）-> 可执行文件同目录 -> 同目录/resources
-// -> 上级目录 -> PATH。
+// -> 上级目录。不再回退 PATH：打包后缺失内置后端时应明确报错，
+// 而不是悄悄跑起机器上任意版本的 go-magic。
 //
 // resourceDir 来自 mygo.App.Path(mygo.PathResources)：
 //   - 打包后 macOS 为 <App>.app/Contents/Resources，Windows/Linux 为安装目录；
@@ -173,10 +205,6 @@ func findBackendPath(explicit, resourceDir string) (string, error) {
 			filepath.Join(dir, "..", name),
 			filepath.Join(dir, "..", "resources", name),
 		)
-	}
-	// 开发期从 PATH 查找（例如直接 go run 或已装到 PATH 的二进制）。
-	if p, err := exec.LookPath(name); err == nil {
-		candidates = append(candidates, p)
 	}
 
 	for _, c := range candidates {
@@ -258,17 +286,27 @@ func waitForPortRelease(port int, budget time.Duration) {
 	log.Printf("[backend] port %d still busy after %s; spawning anyway", port, budget)
 }
 
-// checkBackendHealth 用标准 net/http 探测 GET /health 是否返回 2xx。
+// checkBackendHealth 探测 GET /api/health：2xx 且 JSON 中 status=="healthy" 才算就绪。
+// 不用 /health：后端没有该路由，会落到 SPA 回退返回 index.html 200，既测不出真实健康状态，
+// 也容易与本机其他服务的 200 响应混淆。
 func checkBackendHealth(port int) bool {
-	url := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+	url := fmt.Sprintf("http://127.0.0.1:%d/api/health", port)
 	resp, err := healthHTTPClient.Get(url)
 	if err != nil {
 		return false
 	}
 	defer resp.Body.Close()
-	// 排空有限长度的响应体，便于连接正确关闭。
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return false
+	}
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&payload); err != nil {
+		return false
+	}
+	return payload.Status == "healthy"
 }
 
 // waitForBackendReady 阻塞等待后端就绪。generation 用于识别等待期间后端是否被替换。
@@ -373,10 +411,13 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 		return 0, 0, err
 	}
 
-	cmd := exec.Command(path, "server", "--port", fmt.Sprintf("%d", port))
-	cmd.Env = append(os.Environ(), fmt.Sprintf("GOMAGIC_PORT=%d", port))
-	if m.resourceDir != "" && runtime.GOOS != "windows" {
-		cmd.Dir = m.resourceDir
+	cmd := exec.Command(path, "server", "--port", fmt.Sprintf("%d", port), "--host", m.bindHost)
+	cmd.Env = append(os.Environ(), exitOnStdinEOFEnv+"=1")
+	m.mu.Lock()
+	workDir := m.workDir
+	m.mu.Unlock()
+	if workDir != "" {
+		cmd.Dir = workDir
 	}
 	if runtime.GOOS == "windows" {
 		// CREATE_NO_WINDOW：不闪控制台窗口。
@@ -394,13 +435,21 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
+	// 保持 stdin 写端打开：关闭它即通知后端优雅退出；外壳崩溃时 OS 也会关闭，
+	// 后端读到 EOF 后自行退出，避免 Unix 上留下孤儿后端。
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return 0, 0, err
+	}
 
 	m.clearStderrTail()
 
 	if err := ctx.Err(); err != nil {
+		_ = stdin.Close()
 		return 0, 0, err
 	}
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
 		return 0, 0, fmt.Errorf("spawn backend %s: %w", path, err)
 	}
 
@@ -409,11 +458,12 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 	m.mu.Lock()
 	m.cmd = cmd
 	m.exitCh = exitCh
+	m.stdin = stdin
 	m.port = port
 	m.lastPort = port
 	m.mu.Unlock()
 
-	log.Printf("[backend] spawned PID %d on port %d (%s)", cmd.Process.Pid, port, path)
+	log.Printf("[backend] spawned PID %d on port %d (%s, host=%s)", cmd.Process.Pid, port, path, m.bindHost)
 
 	// 加入 kill-on-close Job（Windows）：即使外壳被强杀也不会留下孤儿后端。
 	attachJobObject(cmd.Process.Pid)
@@ -535,16 +585,21 @@ func (m *BackendManager) stopCurrent() {
 	m.mu.Lock()
 	cmd := m.cmd
 	ch := m.exitCh
+	stdin := m.stdin
 	m.cmd = nil
 	m.exitCh = nil
+	m.stdin = nil
 	m.port = 0
 	m.mu.Unlock()
-	m.stopCmd(cmd, ch)
+	m.stopCmd(cmd, ch, stdin)
 }
 
-// stopCmd 停止给定进程：先发信号并阻塞等待退出通道，
-// 超时再强杀整个进程树，并短暂等待其被回收。
-func (m *BackendManager) stopCmd(cmd *exec.Cmd, exited <-chan struct{}) {
+// stopCmd 停止给定进程：先关闭 stdin 通知后端优雅退出并等待退出通道；
+// 超时再发信号/强杀整个进程树，并短暂等待其被回收。
+func (m *BackendManager) stopCmd(cmd *exec.Cmd, exited <-chan struct{}, stdin io.Closer) {
+	if stdin != nil {
+		_ = stdin.Close()
+	}
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
@@ -554,13 +609,20 @@ func (m *BackendManager) stopCmd(cmd *exec.Cmd, exited <-chan struct{}) {
 	pid := cmd.Process.Pid
 	log.Printf("[backend] stopping PID %d", pid)
 
+	select {
+	case <-exited:
+		log.Printf("[backend] PID %d stopped gracefully", pid)
+		return
+	case <-time.After(stopGracePeriod):
+	}
+	log.Printf("[backend] PID %d did not exit within %s after stdin close, terminating", pid, stopGracePeriod)
 	signalGraceful(cmd)
 
 	select {
 	case <-exited:
 		log.Printf("[backend] PID %d stopped", pid)
-	case <-time.After(stopGracePeriod):
-		log.Printf("[backend] PID %d did not exit within %s, force killing process tree", pid, stopGracePeriod)
+	case <-time.After(time.Second):
+		log.Printf("[backend] PID %d still alive, force killing process tree", pid)
 		killProcessTree(cmd)
 		select {
 		case <-exited:

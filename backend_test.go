@@ -2,22 +2,28 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
 
 // TestMain 支持"辅助进程模式"：当环境变量 GOMAGIC_TEST_HELPER 被设置时，
-// 当前测试二进制会伪装成 go-magic 后端——在 GOMAGIC_PORT 上起一个只响应
-// /health 的 HTTP 服务。这样 lifecycle 测试无需真实的后端二进制即可运行。
+// 当前测试二进制会伪装成 go-magic 后端——按 `server --port N --host H` 参数
+// 起一个只响应 /api/health 的 HTTP 服务，并在 stdin 读到 EOF 时退出（与真实
+// 后端行为一致，用于验证优雅停止/父进程退出路径）。
 //
 // 模式取值：
-//   - "1"        ：普通假后端，收到 SIGTERM 按默认行为退出；
+//   - "1"        ：普通假后端；
+//   - "unhealthy"：/api/health 持续返回 503；
 //   - "stubborn" ：忽略 SIGTERM，用于验证 stopCmd 的宽限期/强杀时序。
 func TestMain(m *testing.M) {
 	if mode := os.Getenv("GOMAGIC_TEST_HELPER"); mode != "" {
@@ -27,14 +33,34 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// helperPort 从 `server --port N` 参数里取端口（与真实后端一致，不依赖环境变量）。
+func helperPort(args []string) string {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--port" && i+1 < len(args) {
+			return args[i+1]
+		}
+		if v, ok := strings.CutPrefix(args[i], "--port="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
 func runHelperBackend(mode string) {
-	port := os.Getenv("GOMAGIC_PORT")
+	port := helperPort(os.Args[1:])
 	if port == "" {
 		os.Exit(2)
 	}
 	if mode == "stubborn" {
 		// 忽略 SIGTERM：只有 SIGKILL/taskkill 才能结束，用于测宽限期。
 		ignoreTermSignal()
+	}
+	// 记录启动参数与关键环境变量，供测试断言 Start 的调用方式。
+	if argsFile := os.Getenv("GOMAGIC_TEST_ARGSFILE"); argsFile != "" {
+		content := strings.Join(os.Args[1:], " ") + "\n" + os.Getenv("GOMAGIC_EXIT_ON_STDIN_EOF") + "\n"
+		if err := os.WriteFile(argsFile, []byte(content), 0o644); err != nil {
+			os.Exit(4)
+		}
 	}
 	// 记录 PID，供测试断言"没有双后端/孤儿进程"。
 	if pidFile := os.Getenv("GOMAGIC_TEST_PIDFILE"); pidFile != "" {
@@ -43,14 +69,20 @@ func runHelperBackend(mode string) {
 			_ = f.Close()
 		}
 	}
+	// 模拟真实后端：stdin EOF（外壳关闭管道或外壳崩溃）时退出。
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}()
 	mux := http.NewServeMux()
 	status := http.StatusOK
-	body := "ok"
+	body := `{"status":"healthy"}`
 	if mode == "unhealthy" {
 		status = http.StatusServiceUnavailable
-		body = "starting"
+		body = `{"status":"starting"}`
 	}
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/api/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
 	})
@@ -140,8 +172,8 @@ func TestPortAvailability(t *testing.T) {
 	}
 }
 
-// startFakeHealthServer 起一个最小 HTTP 服务，按给定状态行回应所有请求。
-func startFakeHealthServer(t *testing.T, statusLine string) int {
+// startFakeHealthServer 起一个最小 HTTP 服务，按给定状态行与响应体回应所有请求。
+func startFakeHealthServer(t *testing.T, statusLine, body string) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -158,7 +190,8 @@ func startFakeHealthServer(t *testing.T, statusLine string) int {
 				defer c.Close()
 				buf := make([]byte, 1024)
 				_, _ = c.Read(buf)
-				resp := statusLine + "\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+				resp := statusLine + "\r\nContent-Type: application/json\r\nContent-Length: " +
+					strconv.Itoa(len(body)) + "\r\nConnection: close\r\n\r\n" + body
 				_, _ = c.Write([]byte(resp))
 			}(conn)
 		}
@@ -169,18 +202,20 @@ func startFakeHealthServer(t *testing.T, statusLine string) int {
 func TestCheckBackendHealth(t *testing.T) {
 	cases := []struct {
 		status string
+		body   string
 		want   bool
 	}{
-		{"HTTP/1.1 200 OK", true},
-		{"HTTP/1.1 204 No Content", true},
-		{"HTTP/1.1 299 Custom", true},
-		{"HTTP/1.1 404 Not Found", false},
-		{"HTTP/1.1 500 Internal Server Error", false},
+		{"HTTP/1.1 200 OK", `{"status":"healthy"}`, true},
+		{"HTTP/1.1 200 OK", `{"status":"starting"}`, false},
+		{"HTTP/1.1 200 OK", `not json`, false},
+		{"HTTP/1.1 204 No Content", ``, false},
+		{"HTTP/1.1 503 Service Unavailable", `{"status":"healthy"}`, false},
+		{"HTTP/1.1 404 Not Found", `{"status":"healthy"}`, false},
 	}
 	for _, tc := range cases {
-		port := startFakeHealthServer(t, tc.status)
+		port := startFakeHealthServer(t, tc.status, tc.body)
 		if got := checkBackendHealth(port); got != tc.want {
-			t.Errorf("checkBackendHealth with %q = %v, want %v", tc.status, got, tc.want)
+			t.Errorf("checkBackendHealth with %q %q = %v, want %v", tc.status, tc.body, got, tc.want)
 		}
 	}
 
@@ -191,22 +226,125 @@ func TestCheckBackendHealth(t *testing.T) {
 }
 
 func TestFindBackendPath(t *testing.T) {
-	// 显式路径 + resources 目录都应能找到刚构建的后端
-	path, err := findBackendPath("resources/"+backendBinaryName(), "resources")
-	if err != nil {
-		t.Skipf("backend binary not built yet: %v", err)
+	name := backendBinaryName()
+
+	// 显式路径优先。
+	explicit := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(explicit, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if path == "" {
-		t.Error("expected a backend path")
+	got, err := findBackendPath(explicit, "")
+	if err != nil {
+		t.Fatalf("explicit path not found: %v", err)
+	}
+	if want, _ := filepath.Abs(explicit); got != want {
+		t.Errorf("explicit path = %q, want %q", got, want)
 	}
 
-	// 仅通过资源目录也应定位到后端（打包后的关键路径）
-	path2, err := findBackendPath("", "resources")
-	if err != nil {
-		t.Skipf("backend binary not built yet: %v", err)
+	// 打包后的关键布局：<resourceDir>/<name>。
+	resDir := t.TempDir()
+	resBin := filepath.Join(resDir, name)
+	if err := os.WriteFile(resBin, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if path2 == "" {
-		t.Error("expected a backend path via resourceDir")
+	got, err = findBackendPath("", resDir)
+	if err != nil {
+		t.Fatalf("resource dir path not found: %v", err)
+	}
+	if want, _ := filepath.Abs(resBin); got != want {
+		t.Errorf("resource dir path = %q, want %q", got, want)
+	}
+
+	// 缺失时应报错，而不是回退 PATH 里的任意 go-magic。
+	if _, err := findBackendPath("", t.TempDir()); !errors.Is(err, errBackendNotFound) {
+		t.Errorf("missing backend error = %v, want errBackendNotFound", err)
+	}
+}
+
+func TestSanitizeInternalPath(t *testing.T) {
+	cases := map[string]string{
+		"":                    "/",
+		"/":                   "/",
+		"/chat/abc?x=1#y":     "/chat/abc?x=1#y",
+		"//evil.example.com/": "/",
+		"http://evil.com/":    "/",
+		"chat":                "/",
+		"/a\r\nb":             "/",
+		"/a\x00b":             "/",
+	}
+	for in, want := range cases {
+		if got := sanitizeInternalPath(in); got != want {
+			t.Errorf("sanitizeInternalPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestBackendDataDir(t *testing.T) {
+	t.Setenv("GO_MAGIC_HOME", filepath.Join("tmp", "custom-magic"))
+	if got := backendDataDir(); got != filepath.Join("tmp", "custom-magic") {
+		t.Errorf("backendDataDir with GO_MAGIC_HOME = %q", got)
+	}
+	t.Setenv("GO_MAGIC_HOME", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if got, want := backendDataDir(), filepath.Join(home, ".magic"); got != want {
+		t.Errorf("backendDataDir with HOME = %q, want %q", got, want)
+	}
+}
+
+func TestResolveBindHost(t *testing.T) {
+	t.Setenv("GOMAGIC_BIND_HOST", "")
+	if got := resolveBindHost(); got != defaultBindHost {
+		t.Errorf("default bind host = %q, want %q", got, defaultBindHost)
+	}
+	t.Setenv("GOMAGIC_BIND_HOST", "0.0.0.0")
+	if got := resolveBindHost(); got != "0.0.0.0" {
+		t.Errorf("override bind host = %q, want 0.0.0.0", got)
+	}
+}
+
+// TestStartArgsAndEnv 断言外壳按约定启动后端：--port/--host 参数、stdin EOF 退出开关。
+func TestStartArgsAndEnv(t *testing.T) {
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	t.Setenv("GOMAGIC_TEST_HELPER", "1")
+	t.Setenv("GOMAGIC_TEST_ARGSFILE", argsFile)
+	t.Setenv("GOMAGIC_BIND_HOST", "")
+
+	mgr := NewBackendManager(testBin, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	port, _, err := mgr.Start(ctx)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer mgr.Stop()
+
+	var data []byte
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if d, err := os.ReadFile(argsFile); err == nil && len(d) > 0 {
+			data = d
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("helper did not record its args in time")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("unexpected args file content: %q", string(data))
+	}
+	wantArgs := fmt.Sprintf("server --port %d --host %s", port, defaultBindHost)
+	if lines[0] != wantArgs {
+		t.Errorf("backend args = %q, want %q", lines[0], wantArgs)
+	}
+	if lines[1] != "1" {
+		t.Errorf("GOMAGIC_EXIT_ON_STDIN_EOF = %q, want 1", lines[1])
 	}
 }
 

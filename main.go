@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"encoding/base64"
 	"fmt"
 	"log"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -25,6 +27,7 @@ import (
 //   - 后端就绪后窗口导航到 http://127.0.0.1:<port>
 //   - 外部链接交给系统浏览器，本地链接留在窗口内
 //   - 窗口位置/大小/最大化状态由 mygo 内置的 StateKey 持久化
+//   - 单实例：再次启动时激活已有窗口；关闭窗口隐藏到托盘，后端继续运行
 //   - 全局快捷键：置顶、刷新、重启后端、关于、日志/数据目录、文档、退出
 //   - 后端意外退出时指数退避自动重启
 
@@ -38,6 +41,12 @@ var (
 	gitCommit     = "unknown"
 	buildTime     = "unknown"
 	backendCommit = "unknown" // go-magic 后端源码提交，构建脚本注入
+
+	//go:embed resources/icon.png
+	trayIconPNG []byte
+
+	shortcutFailMu sync.Mutex
+	shortcutFailed []string
 )
 
 func main() {
@@ -66,6 +75,11 @@ func main() {
 	backendMgr.SetFailureNotifier(func(err error) {
 		showMessage("后端启动失败", formatBackendFailure(backendMgr, err))
 	})
+	// 后端工作目录统一设为可写的应用数据目录：不放进只读安装目录/签名 bundle，
+	// 也不随启动方式（资源管理器、运行对话框）漂移。
+	if dir, err := mygo.App.Path(mygo.PathUserData); err == nil && dir != "" {
+		backendMgr.SetWorkDir(dir)
+	}
 
 	// 全局可访问的 UI 句柄（mygo 的窗口方法可从任意 goroutine 调用）。
 	var (
@@ -89,13 +103,20 @@ func main() {
 		activateMainWindow(getWindow)
 	})
 
-	// 把窗口导航到后端界面。
+	// macOS 点击 Dock 图标且没有可见窗口时，把隐藏的主窗口带回来。
+	mygo.App.OnActivate(func(hasVisibleWindows bool) {
+		if !hasVisibleWindows {
+			activateMainWindow(getWindow)
+		}
+	})
+
+	// 把窗口导航到后端界面；后端重启后保留当前所在路径（path+query+hash）。
 	navigateToBackend := func(port int) {
 		w := getWindow()
 		if w == nil || w.IsDestroyed() {
 			return
 		}
-		target := fmt.Sprintf("http://127.0.0.1:%d/", port)
+		target := fmt.Sprintf("http://127.0.0.1:%d%s", port, currentBackendPath(w))
 		log.Printf("[ui] navigating to %s", target)
 		_ = w.Page().LoadURL(target)
 	}
@@ -107,8 +128,12 @@ func main() {
 		go navigateToBackend(port)
 	}
 
+	// quitting 标记真正的退出流程已开始：此时窗口关闭不能再被拦截为“隐藏到托盘”。
+	var quitting atomic.Bool
+
 	// 退出时优雅停止后端，并等待监督循环完成清理（避免取消与 Start 竞态留下孤儿进程）。
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		quitting.Store(true)
 		log.Printf("[app] quitting, stopping backend")
 		cancel()
 		backendMgr.Stop()
@@ -123,8 +148,30 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
-		// 注册全局快捷键（best-effort）。
-		registerShortcuts(backendMgr, ctx, getWindow)
+		// 注册全局快捷键（best-effort）；失败项在“关于”里展示，避免静默失效。
+		setShortcutFailures(registerShortcuts(backendMgr, ctx, getWindow))
+
+		// 托盘：关闭窗口时隐藏而不是退出，后端与进行中的任务继续运行。
+		// 托盘创建失败则退化为关闭即退出，避免窗口藏起来无法恢复。
+		var trayReady atomic.Bool
+		if _, err := mygo.NewTray(mygo.TrayOptions{
+			ID:      "main",
+			Icon:    trayIconPNG,
+			ToolTip: "Go Magic",
+			Menu: mygo.NewMenu([]*mygo.MenuItem{
+				{Label: "显示主窗口", Click: func(*mygo.MenuItem, *mygo.Window) {
+					activateMainWindow(getWindow)
+				}},
+				mygo.Separator(),
+				{Label: "退出 Go Magic", Click: func(*mygo.MenuItem, *mygo.Window) {
+					mygo.App.Quit()
+				}},
+			}),
+		}); err != nil {
+			log.Printf("[tray] create failed, closing window will quit: %v", err)
+		} else {
+			trayReady.Store(true)
+		}
 
 		// 创建主窗口：先显示 splash，后端就绪后再导航。
 		win := mygo.NewWindow(mygo.WindowOptions{
@@ -138,6 +185,16 @@ func main() {
 			StateKey:        "main", // mygo 内置窗口状态持久化
 		})
 		setWindow(win)
+
+		// 关闭窗口：有托盘时隐藏窗口保留后端运行；显式退出（托盘/快捷键/系统）照常关闭。
+		win.OnClose(func(e *mygo.CloseEvent) {
+			if quitting.Load() || !trayReady.Load() {
+				return
+			}
+			e.PreventDefault()
+			win.Hide()
+			log.Printf("[ui] window hidden to tray; backend keeps running")
+		})
 
 		// 导航拦截：本地后端链接留在窗口内，其他链接用系统浏览器打开。
 		win.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
@@ -306,8 +363,28 @@ func resolveResourceDir() string {
 
 // aboutText 生成关于对话框文本。
 func aboutText() string {
-	return fmt.Sprintf("Go Magic Desktop (mygo)\n\n版本: %s\nGit 提交: %s\n构建时间: %s\n后端提交: %s\nGo: %s\n平台: %s/%s",
+	var b strings.Builder
+	fmt.Fprintf(&b, "Go Magic Desktop (mygo)\n\n版本: %s\nGit 提交: %s\n构建时间: %s\n后端提交: %s\nGo: %s\n平台: %s/%s",
 		appVersion, gitCommit, buildTime, backendCommit, goVersion(), runtime.GOOS, runtime.GOARCH)
+	if fails := shortcutFailures(); len(fails) > 0 {
+		b.WriteString("\n\n以下全局快捷键注册失败（可能被其他程序占用）：\n")
+		for _, f := range fails {
+			b.WriteString("  " + f + "\n")
+		}
+	}
+	return b.String()
+}
+
+func setShortcutFailures(list []string) {
+	shortcutFailMu.Lock()
+	shortcutFailed = append([]string(nil), list...)
+	shortcutFailMu.Unlock()
+}
+
+func shortcutFailures() []string {
+	shortcutFailMu.Lock()
+	defer shortcutFailMu.Unlock()
+	return append([]string(nil), shortcutFailed...)
 }
 
 func goVersion() string {
@@ -317,8 +394,9 @@ func goVersion() string {
 	return runtime.Version()
 }
 
-// registerShortcuts 注册全局快捷键。
-func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindow func() *mygo.Window) {
+// registerShortcuts 注册全局快捷键，返回注册失败项（如 “Ctrl+Alt+B（重启后端）”），
+// 供“关于”对话框提示用户。
+func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindow func() *mygo.Window) []string {
 	bindings := []struct {
 		acc  string
 		desc string
@@ -353,7 +431,7 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 			openLogDir()
 		}},
 		{"Ctrl+Alt+D", "打开数据目录", func() {
-			openAppDir(mygo.PathAppData)
+			openDir(backendDataDir())
 		}},
 		{"Ctrl+Alt+H", "打开文档", func() {
 			go openExternal(docsURL)
@@ -367,12 +445,15 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 		}},
 	}
 
+	var failed []string
 	for _, b := range bindings {
 		acc, fn := b.acc, b.fn
 		if err := mygo.GlobalShortcut.RegisterWith(acc, mygo.GlobalShortcutOptions{Description: b.desc}, fn); err != nil {
 			log.Printf("[shortcut] failed to register %s: %v", acc, err)
+			failed = append(failed, fmt.Sprintf("%s（%s）", acc, b.desc))
 		}
 	}
+	return failed
 }
 
 // updateCheckInProgress 防止重复触发检查更新。
@@ -458,13 +539,28 @@ func showMessage(title, message string) {
 	}()
 }
 
-// openAppDir 打开应用数据/日志目录，不存在则先创建。
-func openAppDir(name mygo.PathName) {
-	dir, err := mygo.App.Path(name)
-	if err != nil {
-		log.Printf("[app] resolve path %s: %v", name, err)
-		return
+// backendDataDir 返回 go-magic 后端的数据目录，规则与后端 config.GetMagicHome 一致：
+// GO_MAGIC_HOME > $HOME/.magic > 用户主目录/.magic。
+func backendDataDir() string {
+	if v := strings.TrimSpace(os.Getenv("GO_MAGIC_HOME")); v != "" {
+		return v
 	}
+	if home := os.Getenv("HOME"); home != "" {
+		return filepath.Join(home, ".magic")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".magic")
+	}
+	return filepath.Join(os.TempDir(), ".magic")
+}
+
+// openLogDir 打开实际写入日志的目录（与 logging.go 的 logDir 保持一致）。
+func openLogDir() {
+	openDir(logDir())
+}
+
+// openDir 创建目录并用系统文件管理器打开。
+func openDir(dir string) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		log.Printf("[app] mkdir %s: %v", dir, err)
 	}
@@ -475,17 +571,30 @@ func openAppDir(name mygo.PathName) {
 	}()
 }
 
-// openLogDir 打开实际写入日志的目录（与 logging.go 的 logDir 保持一致）。
-func openLogDir() {
-	dir := logDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		log.Printf("[app] mkdir %s: %v", dir, err)
+// currentBackendPath 返回当前页面在后端内的相对路径（path+query+hash），
+// 用于后端重启/崩溃恢复后保留用户所在路由；非后端页面（如 splash）返回 "/"。
+func currentBackendPath(w *mygo.Window) string {
+	u, err := url.Parse(w.Page().URL())
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !isLoopbackHost(u.Hostname()) {
+		return "/"
 	}
-	go func() {
-		if err := mygo.Shell.OpenPath(dir); err != nil {
-			log.Printf("[app] open %s: %v", dir, err)
-		}
-	}()
+	v, err := w.Page().Eval("location.pathname + location.search + location.hash")
+	if err != nil {
+		return "/"
+	}
+	s, _ := v.(string)
+	return sanitizeInternalPath(s)
+}
+
+// sanitizeInternalPath 只接受以单个 "/" 开头的站内路径，拒绝协议相对地址与控制字符。
+func sanitizeInternalPath(p string) string {
+	if p == "" || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return "/"
+	}
+	if strings.ContainsAny(p, "\r\n\t\x00") {
+		return "/"
+	}
+	return p
 }
 
 // formatBackendFailure 组装连续启动失败时的用户提示（原因 + 最近 stderr + 日志路径）。
