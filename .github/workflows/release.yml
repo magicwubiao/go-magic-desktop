@@ -140,4 +140,5 @@ jobs:
         run: |
           # mygo 会自行去掉版本前缀，build.sh 也接受 v 前缀；这里统一成无前缀。
           export VERSION="${VERSION#v}"
-          ./build.sh release --upload
+          # 显式用 bash 调用，避免文件可执行位丢失时 Permission denied。
+          bash ./build.sh release --upload
