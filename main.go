@@ -55,6 +55,9 @@ func main() {
 	// 应用元数据：先设置名称，保证 mygo.PathLogs 等路径基于最终应用名。
 	mygo.App.SetName("Go Magic")
 	mygo.App.SetVersion(appVersion)
+	// 声明应用支持的语言：英文优先兜底，其次简体/繁体中文。
+	// mygo 的 App.Locale 会按系统语言从这些语言里选出最匹配的一项。
+	mygo.App.SetLanguages("en", "zh-Hans", "zh-Hant")
 
 	// 单实例：第二次启动不再起第二个外壳和后端（二者会争用同一数据目录、
 	// 全局快捷键和日志文件），而是把命令行交给已运行的实例后立即退出。
@@ -75,7 +78,7 @@ func main() {
 	resourceDir := resolveResourceDir()
 	backendMgr := NewBackendManager("", resourceDir)
 	backendMgr.SetFailureNotifier(func(err error) {
-		showMessage("后端启动失败", formatBackendFailure(backendMgr, err))
+		showMessage(tr("app.backendStartFailed"), formatBackendFailure(backendMgr, err))
 	})
 	// 后端工作目录统一设为可写的应用数据目录：不放进只读安装目录/签名 bundle，
 	// 也不随启动方式（资源管理器、运行对话框）漂移。
@@ -150,6 +153,8 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
+		log.Printf("[app] ui language=%s", uiLanguage())
+
 		// 注册全局快捷键（best-effort）；失败项在“关于”里展示，避免静默失效。
 		setShortcutFailures(registerShortcuts(backendMgr, ctx, getWindow))
 
@@ -162,11 +167,11 @@ func main() {
 			IconIsTemplate: true,
 			ToolTip:        "Go Magic",
 			Menu: mygo.NewMenu([]*mygo.MenuItem{
-				{Label: "显示主窗口", Click: func(*mygo.MenuItem, *mygo.Window) {
+				{Label: tr("tray.show"), Click: func(*mygo.MenuItem, *mygo.Window) {
 					activateMainWindow(getWindow)
 				}},
 				mygo.Separator(),
-				{Label: "退出 Go Magic", Click: func(*mygo.MenuItem, *mygo.Window) {
+				{Label: tr("tray.quit"), Click: func(*mygo.MenuItem, *mygo.Window) {
 					mygo.App.Quit()
 				}},
 			}),
@@ -321,7 +326,7 @@ func splashURL() string {
  @keyframes s{to{transform:rotate(360deg)}}
 </style></head><body><div class="wrap">
 <div class="logo">G</div><div class="title">Go Magic</div>
-<div class="spin"></div><div class="msg">正在启动服务…</div>
+<div class="spin"></div><div class="msg">` + tr("app.splashStarting") + `</div>
 </div></body></html>`
 	return "data:text/html;base64," + base64.StdEncoding.EncodeToString([]byte(html))
 }
@@ -372,10 +377,10 @@ func resolveResourceDir() string {
 // aboutText 生成关于对话框文本。
 func aboutText() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Go Magic Desktop (mygo)\n\n版本: %s\nGit 提交: %s\n构建时间: %s\n后端提交: %s\nGo: %s\n平台: %s/%s",
-		appVersion, gitCommit, buildTime, backendCommit, goVersion(), runtime.GOOS, runtime.GOARCH)
+	b.WriteString(trf("about.template",
+		appVersion, gitCommit, buildTime, backendCommit, goVersion(), runtime.GOOS, runtime.GOARCH))
 	if fails := shortcutFailures(); len(fails) > 0 {
-		b.WriteString("\n\n以下全局快捷键注册失败（可能被其他程序占用）：\n")
+		b.WriteString(tr("about.shortcutFailures"))
 		for _, f := range fails {
 			b.WriteString("  " + f + "\n")
 		}
@@ -410,44 +415,44 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 		desc string
 		fn   func()
 	}{
-		{"Ctrl+Alt+P", "置顶/取消置顶", func() {
+		{"Ctrl+Alt+P", tr("shortcut.toggleTop"), func() {
 			if w := getWindow(); w != nil {
 				w.SetAlwaysOnTop(!w.IsAlwaysOnTop())
 			}
 		}},
-		{"Ctrl+Alt+R", "刷新页面", func() {
+		{"Ctrl+Alt+R", tr("shortcut.reload"), func() {
 			if w := getWindow(); w != nil {
 				w.Page().Reload()
 			}
 		}},
-		{"Ctrl+Alt+B", "重启后端", func() {
+		{"Ctrl+Alt+B", tr("shortcut.restart"), func() {
 			// 快捷键回调在主线程执行：重启需等待就绪/优雅停止，必须异步避免冻结 UI。
 			go func() {
 				port, gen, err := backendMgr.Restart(ctx)
 				if err != nil {
 					log.Printf("[shortcut] backend restart failed: %v", err)
-					showMessage("重启后端失败", err.Error())
+					showMessage(tr("app.restartFailed"), err.Error())
 					return
 				}
 				log.Printf("[shortcut] backend restarted on port %d (gen %d)", port, gen)
 			}()
 		}},
-		{"Ctrl+Alt+I", "关于", func() {
-			showMessage("关于 Go Magic", aboutText())
+		{"Ctrl+Alt+I", tr("shortcut.about"), func() {
+			showMessage(tr("app.aboutTitle"), aboutText())
 		}},
-		{"Ctrl+Alt+L", "打开日志目录", func() {
+		{"Ctrl+Alt+L", tr("shortcut.logsDir"), func() {
 			openLogDir()
 		}},
-		{"Ctrl+Alt+D", "打开数据目录", func() {
+		{"Ctrl+Alt+D", tr("shortcut.dataDir"), func() {
 			openDir(backendDataDir())
 		}},
-		{"Ctrl+Alt+H", "打开文档", func() {
+		{"Ctrl+Alt+H", tr("shortcut.docs"), func() {
 			go openExternal(docsURL)
 		}},
-		{"Ctrl+Alt+U", "检查更新", func() {
+		{"Ctrl+Alt+U", tr("shortcut.checkUpdate"), func() {
 			checkForUpdates(ctx)
 		}},
-		{"Ctrl+Alt+Q", "退出", func() {
+		{"Ctrl+Alt+Q", tr("shortcut.quit"), func() {
 			// 必须走 Quit 触发 OnBeforeQuit；Exit 不触发退出事件，会跳过后端清理。
 			mygo.App.Quit()
 		}},
@@ -458,7 +463,7 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 		acc, fn := b.acc, b.fn
 		if err := mygo.GlobalShortcut.RegisterWith(acc, mygo.GlobalShortcutOptions{Description: b.desc}, fn); err != nil {
 			log.Printf("[shortcut] failed to register %s: %v", acc, err)
-			failed = append(failed, fmt.Sprintf("%s（%s）", acc, b.desc))
+			failed = append(failed, trf("shortcut.failedFormat", acc, b.desc))
 		}
 	}
 	return failed
@@ -488,24 +493,24 @@ func checkForUpdates(ctx context.Context) {
 		update, err := mygo.Updater.Check(checkCtx)
 		if err != nil {
 			log.Printf("[update] check failed: %v", err)
-			showMessage("检查更新失败", "无法连接到更新服务器，请稍后重试。\n\n"+err.Error())
+			showMessage(tr("update.checkFailedTitle"), tr("update.checkFailedBody")+err.Error())
 			return
 		}
 		if update == nil {
-			showMessage("已是最新版本", "当前已是最新版本（"+appVersion+"）。")
+			showMessage(tr("update.upToDateTitle"), trf("update.upToDateBody", appVersion))
 			return
 		}
 
 		notes := strings.TrimSpace(update.Notes)
 		if notes == "" {
-			notes = "发现新版本 " + update.Version + "。"
+			notes = trf("update.availableNotes", update.Version)
 		}
 		res, err := mygo.Dialog.Message(mygo.MessageOptions{
 			Type:          mygo.MessageInfo,
-			Title:         "发现新版本 " + update.Version,
-			Message:       "当前版本 " + appVersion + "，有新版本 " + update.Version + " 可用。是否现在更新？",
+			Title:         trf("update.availableTitle", update.Version),
+			Message:       trf("update.availablePrompt", appVersion, update.Version),
 			Detail:        notes,
-			Buttons:       []string{"立即更新", "稍后"},
+			Buttons:       []string{tr("update.buttonNow"), tr("update.buttonLater")},
 			DefaultButton: 0,
 			CancelButton:  1,
 		})
@@ -522,15 +527,15 @@ func checkForUpdates(ctx context.Context) {
 			}
 		}); err != nil {
 			log.Printf("[update] install failed: %v", err)
-			showMessage("更新失败", "下载或安装更新时出错：\n\n"+err.Error())
+			showMessage(tr("update.installFailed"), tr("update.installFailedBody")+err.Error())
 			return
 		}
 
 		// 同步等待用户确认后再重启，避免异步提示框被 Relaunch 立即吞掉而看不到。
 		_, _ = mygo.Dialog.Message(mygo.MessageOptions{
 			Type:    mygo.MessageInfo,
-			Title:   "更新已就绪",
-			Message: "新版本已安装，点击“确定”后应用将重新启动。",
+			Title:   tr("update.readyTitle"),
+			Message: tr("update.readyBody"),
 		})
 		mygo.App.Relaunch()
 	}()
@@ -608,19 +613,19 @@ func sanitizeInternalPath(p string) string {
 // formatBackendFailure 组装连续启动失败时的用户提示（原因 + 最近 stderr + 日志路径）。
 func formatBackendFailure(mgr *BackendManager, err error) string {
 	var b strings.Builder
-	b.WriteString("后端启动失败：\n")
+	b.WriteString(tr("backend.failHeader"))
 	b.WriteString(err.Error())
-	b.WriteString("\n\n应用会继续自动重试。")
+	b.WriteString(tr("backend.failRetry"))
 	tail := mgr.StderrTail()
 	if len(tail) > 10 {
 		tail = tail[len(tail)-10:]
 	}
 	if len(tail) > 0 {
-		b.WriteString("\n\n最近 stderr 输出：\n")
+		b.WriteString(tr("backend.failStderr"))
 		b.WriteString(strings.Join(tail, "\n"))
 	}
 	if lp := logFilePath(); lp != "" {
-		b.WriteString("\n\n完整日志：")
+		b.WriteString(tr("backend.failLogPath"))
 		b.WriteString(lp)
 	}
 	return b.String()
