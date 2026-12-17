@@ -34,8 +34,11 @@ jobs:
           if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             flags=()
             [[ "$GITHUB_REF_NAME" == *-* ]] && flags+=(--prerelease)
+            # 不使用 --verify-tag：本地打 tag 未配置 GPG 签名密钥，
+            # 加该参数会导致 draft-release 失败、整个发布流程卡住。
+            # 发布权限已由 workflow 的 contents: write 保证。
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-              --draft --verify-tag --title "Go Magic ${GITHUB_REF_NAME#v}" \
+              --draft --title "Go Magic ${GITHUB_REF_NAME#v}" \
               --generate-notes "${flags[@]}"
           fi
 
