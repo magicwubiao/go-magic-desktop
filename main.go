@@ -42,7 +42,9 @@ var (
 	buildTime     = "unknown"
 	backendCommit = "unknown" // go-magic 后端源码提交，构建脚本注入
 
-	//go:embed resources/icon.png
+	// 托盘专用图标：透明底 + 黑色图形，32x32（mygo 建议尺寸；直接嵌入 512px
+	// 应用图标会被系统缩放得模糊/变形）。配合 IconIsTemplate 在深色任务栏自动反白。
+	//go:embed resources/tray.png
 	trayIconPNG []byte
 
 	shortcutFailMu sync.Mutex
@@ -154,10 +156,11 @@ func main() {
 		// 托盘：关闭窗口时隐藏而不是退出，后端与进行中的任务继续运行。
 		// 托盘创建失败则退化为关闭即退出，避免窗口藏起来无法恢复。
 		var trayReady atomic.Bool
-		if _, err := mygo.NewTray(mygo.TrayOptions{
-			ID:      "main",
-			Icon:    trayIconPNG,
-			ToolTip: "Go Magic",
+		if tray, err := mygo.NewTray(mygo.TrayOptions{
+			ID:             "main",
+			Icon:           trayIconPNG,
+			IconIsTemplate: true,
+			ToolTip:        "Go Magic",
 			Menu: mygo.NewMenu([]*mygo.MenuItem{
 				{Label: "显示主窗口", Click: func(*mygo.MenuItem, *mygo.Window) {
 					activateMainWindow(getWindow)
@@ -171,6 +174,11 @@ func main() {
 			log.Printf("[tray] create failed, closing window will quit: %v", err)
 		} else {
 			trayReady.Store(true)
+			// 左键单击托盘图标恢复/置前主窗口（右键仍弹出菜单）。
+			tray.OnClick(func() {
+				log.Printf("[tray] clicked; activating main window")
+				activateMainWindow(getWindow)
+			})
 		}
 
 		// 创建主窗口：先显示 splash，后端就绪后再导航。
