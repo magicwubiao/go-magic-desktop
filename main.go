@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 )
@@ -239,9 +240,7 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 			go func() { _ = mygo.Shell.OpenExternal(docsURL) }()
 		}},
 		{"Ctrl+Alt+U", "检查更新", func() {
-			// 轻量方案：打开 releases 页面，由用户自行下载安装。
-			// mygo 内置 Updater 需要签名密钥与托管仓库，超出当前外壳职责。
-			go func() { _ = mygo.Shell.OpenExternal(releasesURL) }()
+			checkForUpdates(ctx)
 		}},
 		{"Ctrl+Alt+Q", "退出", func() {
 			mygo.App.Exit(0)
@@ -254,6 +253,65 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 			log.Printf("[shortcut] failed to register %s: %v", acc, err)
 		}
 	}
+}
+
+// checkForUpdates 检查并安装签名更新（应用内自更新）。
+// 开发构建未启用更新或检查出错时，降级为打开 releases 页面。
+func checkForUpdates(ctx context.Context) {
+	go func() {
+		if !mygo.Updater.Enabled() {
+			log.Printf("[update] updates disabled in this build; opening releases page")
+			_ = mygo.Shell.OpenExternal(releasesURL)
+			return
+		}
+
+		checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+
+		update, err := mygo.Updater.Check(checkCtx)
+		if err != nil {
+			log.Printf("[update] check failed: %v", err)
+			showMessage("检查更新失败", "无法连接到更新服务器，请稍后重试。\n\n"+err.Error())
+			return
+		}
+		if update == nil {
+			showMessage("已是最新版本", "当前已是最新版本（"+appVersion+"）。")
+			return
+		}
+
+		notes := strings.TrimSpace(update.Notes)
+		if notes == "" {
+			notes = "发现新版本 " + update.Version + "。"
+		}
+		res, err := mygo.Dialog.Message(mygo.MessageOptions{
+			Type:          mygo.MessageInfo,
+			Title:         "发现新版本 " + update.Version,
+			Message:       "当前版本 " + appVersion + "，有新版本 " + update.Version + " 可用。是否现在更新？",
+			Detail:        notes,
+			Buttons:       []string{"立即更新", "稍后"},
+			DefaultButton: 0,
+			CancelButton:  1,
+		})
+		if err != nil || res.Button != 0 {
+			return
+		}
+
+		installCtx, installCancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer installCancel()
+		if err := update.Install(installCtx, func(downloaded, total int64) {
+			if total > 0 {
+				log.Printf("[update] downloading %d/%d (%.0f%%)", downloaded, total,
+					float64(downloaded)/float64(total)*100)
+			}
+		}); err != nil {
+			log.Printf("[update] install failed: %v", err)
+			showMessage("更新失败", "下载或安装更新时出错：\n\n"+err.Error())
+			return
+		}
+
+		showMessage("更新已就绪", "新版本已安装，应用将重新启动。")
+		mygo.App.Relaunch()
+	}()
 }
 
 // showMessage 显示一个信息对话框（可从任意 goroutine 调用）。

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# 把 go-magic 后端交叉编译到 mygo 的平台资源目录。
+#
+# mygo 的平台资源约定（resources/<os>-<arch>/）：
+#   resources/windows-amd64/go-magic.exe
+#   resources/windows-arm64/go-magic.exe
+#   resources/darwin-amd64/go-magic
+#   resources/darwin-arm64/go-magic
+#   resources/linux-amd64/go-magic
+#   resources/linux-arm64/go-magic
+# mygo build 会按目标平台把这些目录合并进对应安装包，实现"一个后端二进制/平台"。
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
+ok()   { echo -e "${GREEN}$*${NC}"; }
+info() { echo -e "${YELLOW}$*${NC}"; }
+die()  { echo -e "${RED:-$YELLOW}$*${NC}" >&2; exit 1; }
+
+GO_MAGIC_DIR="${GO_MAGIC_DIR:-$ROOT/../go-magic}"
+export GOPROXY="${GOPROXY:-https://goproxy.cn,direct}"
+export GOSUMDB="${GOSUMDB:-sum.golang.google.cn}"
+export GOTOOLCHAIN="${GOTOOLCHAIN:-auto}"
+
+# 目标列表：GOOS/GOARCH -> 资源目录名 -> 输出文件名
+TARGETS=(
+  "windows/amd64"
+  "windows/arm64"
+  "darwin/amd64"
+  "darwin/arm64"
+  "linux/amd64"
+  "linux/arm64"
+)
+
+# 可通过参数只构建指定目标（空格分隔，如 "windows/amd64 linux/amd64"）
+if [ "$#" -gt 0 ]; then
+  TARGETS=("$@")
+fi
+
+if [ ! -f "$GO_MAGIC_DIR/go.mod" ]; then
+  echo "错误：未找到 go-magic 源码：$GO_MAGIC_DIR/go.mod" >&2
+  echo "请设置 GO_MAGIC_DIR 指向 go-magic 源码目录。" >&2
+  exit 1
+fi
+
+build_target() {
+  local target="$1"
+  local goos="${target%/*}"
+  local goarch="${target#*/}"
+  local outdir="$ROOT/resources/${goos}-${goarch}"
+  local name="go-magic"
+  [ "$goos" = "windows" ] && name="go-magic.exe"
+
+  mkdir -p "$outdir"
+  info "==> 编译后端 ${goos}/${goarch} -> resources/${goos}-${goarch}/${name}"
+  (
+    cd "$GO_MAGIC_DIR"
+    CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+      go build -trimpath -ldflags="-s -w" -o "$outdir/$name" ./cmd/magic
+  )
+  ok "    ✓ ${goos}/${goarch} ($(du -h "$outdir/$name" | cut -f1))"
+}
+
+for t in "${TARGETS[@]}"; do
+  build_target "$t"
+done
+
+# 兼容开发期：把当前平台后端也放到 resources/ 根目录（go run / go test 直接使用）。
+HOST_GOOS="$(go env GOOS)"
+HOST_GOARCH="$(go env GOARCH)"
+HOST_NAME="go-magic"
+[ "$HOST_GOOS" = "windows" ] && HOST_NAME="go-magic.exe"
+HOST_SRC="$ROOT/resources/${HOST_GOOS}-${HOST_GOARCH}/${HOST_NAME}"
+if [ -f "$HOST_SRC" ]; then
+  cp -f "$HOST_SRC" "$ROOT/resources/${HOST_NAME}"
+  ok "==> 当前平台后端就位：resources/${HOST_NAME}"
+fi
+
+ok "全部后端编译完成。"

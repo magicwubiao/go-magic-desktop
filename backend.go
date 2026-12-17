@@ -72,17 +72,34 @@ func NewBackendManager(backendPath, resourceDir string) *BackendManager {
 	return &BackendManager{backendPath: backendPath, resourceDir: resourceDir}
 }
 
-// findBackendPath 按优先级查找后端可执行文件：
-// 显式路径 -> 可执行文件同目录 -> 同目录/resources -> 上级目录 -> PATH。
-func findBackendPath(explicit string) (string, error) {
-	name := "go-magic"
+// backendBinaryName 返回当前平台的后端可执行文件名。
+func backendBinaryName() string {
 	if runtime.GOOS == "windows" {
-		name = "go-magic.exe"
+		return "go-magic.exe"
 	}
+	return "go-magic"
+}
+
+// findBackendPath 按优先级查找后端可执行文件：
+// 显式路径 -> mygo 资源目录（打包后）-> 可执行文件同目录 -> 同目录/resources
+// -> 上级目录 -> PATH。
+//
+// resourceDir 来自 mygo.App.Path(mygo.PathResources)：
+//   - 打包后 macOS 为 <App>.app/Contents/Resources，Windows/Linux 为安装目录；
+//   - go run / go test 下为项目 resources/ 目录。
+// 必须优先于 exe 相对路径，否则 macOS app bundle 中找不到后端。
+func findBackendPath(explicit, resourceDir string) (string, error) {
+	name := backendBinaryName()
 
 	candidates := []string{}
 	if explicit != "" {
 		candidates = append(candidates, explicit)
+	}
+	if resourceDir != "" {
+		candidates = append(candidates,
+			filepath.Join(resourceDir, name),
+			filepath.Join(resourceDir, "resources", name),
+		)
 	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
@@ -281,7 +298,7 @@ func backendExitChan(cmd *exec.Cmd) chan struct{} {
 
 // Start 启动后端（不等待就绪）。返回端口与 generation。
 func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
-	path, err := findBackendPath(m.backendPath)
+	path, err := findBackendPath(m.backendPath, m.resourceDir)
 	if err != nil {
 		return 0, 0, err
 	}

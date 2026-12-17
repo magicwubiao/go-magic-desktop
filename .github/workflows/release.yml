@@ -1,0 +1,140 @@
+name: Release
+
+# 打 v* tag 时：交叉编译各平台后端 → mygo 构建/签名/打包 → 上传到 draft release。
+# 复核 draft 后手动发布，即完成一次商业发布。
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # 先建 draft release，避免各平台并行构建各自创建一份。
+  draft-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 校验 tag 格式
+        run: |
+          echo "tag=$GITHUB_REF_NAME"
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-.+)?$ ]] || {
+            echo "tag 必须是 vX.Y.Z 形式（可带预发布后缀）"; exit 1; }
+
+      - name: 创建 draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            flags=()
+            [[ "$GITHUB_REF_NAME" == *-* ]] && flags+=(--prerelease)
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag --title "Go Magic ${GITHUB_REF_NAME#v}" \
+              --generate-notes "${flags[@]}"
+          fi
+
+  build:
+    needs: draft-release
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-latest, platform: "darwin/arm64,darwin/amd64" }
+          - { name: Windows, os: ubuntu-latest, platform: "windows/amd64,windows/arm64" }
+          - { name: Linux, os: ubuntu-latest, platform: "linux/amd64,linux/arm64" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # 后端源码：build.sh 默认取 ../go-magic。CI 里 checkout 到同级目录。
+      - name: Checkout go-magic 后端源码
+        env:
+          BACKEND_REPO: ${{ vars.BACKEND_REPO || 'magicwubiao/go-magic' }}
+          BACKEND_REF: ${{ vars.BACKEND_REF || 'main' }}
+        run: |
+          git clone --depth 1 --branch "$BACKEND_REF" \
+            "https://github.com/$BACKEND_REPO.git" "$GITHUB_WORKSPACE/../go-magic"
+
+      # 仅 Windows 行（Linux runner）需要 NSIS 与 osslsigncode。
+      - name: 安装 NSIS/osslsigncode
+        if: matrix.name == 'Windows' && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nsis osslsigncode
+
+      # Windows Authenticode：有 secret 才写证书文件并注入路径。
+      - name: 写入 Windows 签名证书
+        if: matrix.name == 'Windows'
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+        run: |
+          if [ -z "$WINDOWS_CERTIFICATE" ]; then
+            echo "未配置 WINDOWS_CERTIFICATE，安装包将不带 Authenticode 签名。"
+            exit 0
+          fi
+          echo "$WINDOWS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/code-signing.pfx"
+          echo "WINDOWS_CERTIFICATE_FILE=$RUNNER_TEMP/code-signing.pfx" >> "$GITHUB_ENV"
+
+      # macOS：导入 Developer ID 证书，并把公证凭据存进临时 keychain。
+      - name: 导入 macOS 签名与公证凭据
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CERTIFICATE" ]; then
+            echo "未配置 macOS 签名证书，将使用 ad hoc 签名（不公证）。"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/build.keychain-db"
+          password="build-keychain"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain
+          # 签名身份：优先用显式 secret，否则回退到 team id 拼出的前缀。
+          identity="${MACOS_SIGNING_IDENTITY:-$APPLE_TEAM_ID}"
+          echo "MACOS_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+            xcrun notarytool store-credentials notary --keychain "$keychain" \
+              --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
+            echo "NOTARY_KEYCHAIN_PROFILE=notary" >> "$GITHUB_ENV"
+            echo "NOTARY_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          fi
+
+      - name: 构建并上传
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+          GO_MAGIC_DIR: ${{ github.workspace }}/../go-magic
+          PLATFORMS: ${{ matrix.platform }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          MYGO_WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          # mygo 会自行去掉版本前缀，build.sh 也接受 v 前缀；这里统一成无前缀。
+          export VERSION="${VERSION#v}"
+          ./build.sh release --upload

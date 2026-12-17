@@ -84,13 +84,22 @@ func TestCheckBackendHealth(t *testing.T) {
 }
 
 func TestFindBackendPath(t *testing.T) {
-	// resources/ 下应能找到刚构建的后端
-	path, err := findBackendPath("resources/go-magic.exe")
+	// 显式路径 + resources 目录都应能找到刚构建的后端
+	path, err := findBackendPath("resources/go-magic.exe", "resources")
 	if err != nil {
 		t.Skipf("backend binary not built yet: %v", err)
 	}
 	if path == "" {
 		t.Error("expected a backend path")
+	}
+
+	// 仅通过资源目录也应定位到后端（打包后的关键路径）
+	path2, err := findBackendPath("", "resources")
+	if err != nil {
+		t.Skipf("backend binary not built yet: %v", err)
+	}
+	if path2 == "" {
+		t.Error("expected a backend path via resourceDir")
 	}
 }
 

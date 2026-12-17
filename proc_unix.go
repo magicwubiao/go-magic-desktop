@@ -7,6 +7,11 @@ import (
 	"syscall"
 )
 
+// windowsSysProcAttr 在 Unix 构建中无需实现。backend.go 的两个平台分支
+// 都会被编译（runtime.GOOS 不是编译期常量），因此这里必须提供同签名符号，
+// 否则交叉编译到非 Windows 平台会报 undefined。
+func windowsSysProcAttr() *syscall.SysProcAttr { return nil }
+
 // setUnixProcessGroup 让后端成为独立进程组 leader，便于整树发信号。
 func setUnixProcessGroup(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {

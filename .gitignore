@@ -1,17 +1,31 @@
-# 编译产物
+# 编译产物（外壳 + 后端）
 go-magic-desktop.exe
 go-magic-desktop
 *.exe
 *.app
 *.dmg
 *.deb
+*.rpm
 *.AppImage
 /dist/
 /build/
+/out/
 
-# 后端二进制（由 build.sh 从 go-magic 源码构建，不入库）
+# 后端二进制（由 scripts/build-backends.sh 交叉编译，不入库）
 resources/go-magic.exe
 resources/go-magic
+resources/windows-*/go-magic.exe
+resources/darwin-*/go-magic
+resources/linux-*/go-magic
+
+# 自动更新签名私钥（绝不入库；公钥内置在 mygo.config.ts）
+secrets/
+*.key
+
+# 代码签名证书（CI 由 Secrets 注入）
+certs/
+*.pfx
+*.p12
 
 # 运行日志
 logs/
