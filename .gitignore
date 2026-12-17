@@ -1,0 +1,30 @@
+# 编译产物
+go-magic-desktop.exe
+go-magic-desktop
+*.exe
+*.app
+*.dmg
+*.deb
+*.AppImage
+/dist/
+/build/
+
+# 后端二进制（由 build.sh 从 go-magic 源码构建，不入库）
+resources/go-magic.exe
+resources/go-magic
+
+# 运行日志
+logs/
+*.log
+
+# 本地工作记忆与 IDE
+.workbuddy/
+.vscode/
+.idea/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 启动验证临时文件
+launch_stdout.txt

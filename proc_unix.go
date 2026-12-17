@@ -1,0 +1,35 @@
+//go:build !windows
+
+package main
+
+import (
+	"os/exec"
+	"syscall"
+)
+
+// setUnixProcessGroup 让后端成为独立进程组 leader，便于整树发信号。
+func setUnixProcessGroup(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Setpgid = true
+}
+
+// attachJobObject 在 Unix 上无需实现（进程组信号已覆盖进程树清理）。
+func attachJobObject(pid int) {}
+
+// signalGraceful 向进程组发 SIGTERM。
+func signalGraceful(cmd *exec.Cmd) {
+	if cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+}
+
+// killProcessTree 向整个进程组发 SIGKILL。
+func killProcessTree(cmd *exec.Cmd) {
+	if cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+}
