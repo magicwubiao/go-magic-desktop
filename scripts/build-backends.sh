@@ -46,6 +46,20 @@ if [ ! -f "$GO_MAGIC_DIR/go.mod" ]; then
   exit 1
 fi
 
+# 后端用 //go:embed all:dist 嵌入 Web UI，而 internal/server/dist 被 go-magic
+# 的 .gitignore 忽略，CI 全新 clone 后该目录并不存在；直接 go build 会失败：
+#   internal/server/server.go:50:12: pattern all:dist: no matching files found
+# 复用 go-magic 官方的 gm_ensure_web_dist：缺失或前端源码更新时才构建，
+# 避免在桌面仓库重复维护 npm ci / npm run build 逻辑。
+COMMON_SH="$GO_MAGIC_DIR/scripts/lib/common.sh"
+if [ ! -f "$COMMON_SH" ]; then
+  echo "错误：未找到 go-magic 构建库：$COMMON_SH（go-magic 版本过旧？）" >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+source "$COMMON_SH"
+gm_ensure_web_dist || die "构建 go-magic Web UI 失败（go:embed all:dist 依赖它）"
+
 build_target() {
   local target="$1"
   local goos="${target%/*}"
