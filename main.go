@@ -45,6 +45,15 @@ func main() {
 	mygo.App.SetName("Go Magic")
 	mygo.App.SetVersion(appVersion)
 
+	// 单实例：第二次启动不再起第二个外壳和后端（二者会争用同一数据目录、
+	// 全局快捷键和日志文件），而是把命令行交给已运行的实例后立即退出。
+	// 放在 initLogging 之前：第二个实例不应打开或轮转共享日志文件。
+	// 锁持有到进程退出，所以更新/重启（Relaunch）的新实例会等旧实例清理完再接管。
+	if !mygo.App.RequestSingleInstanceLock() {
+		log.Printf("[app] another instance is already running; handed over and exiting")
+		return
+	}
+
 	// 日志同时写文件与 stderr；文件位于 mygo.PathLogs。
 	initLogging()
 	defer closeLogging()
@@ -73,6 +82,12 @@ func main() {
 		defer mu.Unlock()
 		return mainWindow
 	}
+
+	// 再次双击桌面图标（或命令行再启动）时，把已有主窗口带到前台，而不是新起实例。
+	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
+		log.Printf("[app] second instance launched (args=%v); activating main window", args)
+		activateMainWindow(getWindow)
+	})
 
 	// 把窗口导航到后端界面。
 	navigateToBackend := func(port int) {
@@ -244,6 +259,40 @@ func splashURL() string {
 <div class="spin"></div><div class="msg">正在启动服务…</div>
 </div></body></html>`
 	return "data:text/html;base64," + base64.StdEncoding.EncodeToString([]byte(html))
+}
+
+// activateMainWindow 把已有主窗口恢复到前台。
+// 正常路径窗口已创建，同步调用（以保留 mygo 在 Linux/Wayland 上转交的激活令牌）；
+// 启动瞬间再次启动时窗口可能尚未创建，短暂等待后重试。
+func activateMainWindow(getWindow func() *mygo.Window) {
+	w := getWindow()
+	if w == nil || w.IsDestroyed() {
+		go func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+				if w := getWindow(); w != nil && !w.IsDestroyed() {
+					focusWindow(w)
+					return
+				}
+			}
+			log.Printf("[app] no main window to activate")
+		}()
+		return
+	}
+	focusWindow(w)
+}
+
+// focusWindow 最小化则恢复、隐藏则显示，再置前聚焦。
+// Restore 只对最小化窗口生效，不会把最大化窗口还原成普通大小。
+func focusWindow(w *mygo.Window) {
+	if w.IsMinimized() {
+		w.Restore()
+	}
+	if !w.IsVisible() {
+		w.Show()
+	}
+	w.Focus()
 }
 
 // resolveResourceDir 返回资源目录：打包后用 mygo 的 PathResources，开发期用当前目录。
