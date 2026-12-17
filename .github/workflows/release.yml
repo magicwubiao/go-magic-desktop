@@ -46,6 +46,10 @@ jobs:
     needs: draft-release
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    # mygo 上传产物时要 gh release view / create / upload，均需 contents: write；
+    # 顶层默认只有 contents: read，这里必须覆盖，否则 HTTP 403。
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
