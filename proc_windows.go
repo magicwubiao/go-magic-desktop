@@ -83,7 +83,11 @@ func killProcessTree(cmd *exec.Cmd) {
 		return
 	}
 	// /T 连同子进程，/F 强制。忽略错误：进程可能已经退出。
-	_ = exec.Command("taskkill", "/PID", itoa(cmd.Process.Pid), "/T", "/F").Run()
+	tk := exec.Command("taskkill", "/PID", itoa(cmd.Process.Pid), "/T", "/F")
+	// taskkill 是控制台程序；GUI 外壳（无控制台）直接启动它时，Windows 会临时
+	// 新建一个 conhost 窗口，表现为关闭时闪一下黑窗。CREATE_NO_WINDOW 抑制它。
+	tk.SysProcAttr = windowsSysProcAttr()
+	_ = tk.Run()
 }
 
 func itoa(n int) string {
