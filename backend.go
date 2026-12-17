@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,7 +36,6 @@ import (
 // 从源头杜绝"外部 Stop+Start"与"监督循环自动重启"并发导致的双后端竞态。
 
 const (
-	healthTimeout      = 60 * time.Second
 	healthPollInterval = 300 * time.Millisecond
 	probeTimeout       = 400 * time.Millisecond
 	portReleaseBudget  = 1500 * time.Millisecond
@@ -43,7 +43,11 @@ const (
 	ephemeralTries     = 64
 	stopGracePeriod    = 3 * time.Second
 	maxRestartTries    = 5
+	maxBackendLine     = 64 * 1024
 )
+
+// healthTimeout 是单次启动等待就绪的上限；声明为 var 便于测试缩短。
+var healthTimeout = 60 * time.Second
 
 var preferredPorts = []int{5000, 5001, 5002}
 
@@ -76,7 +80,9 @@ type restartResult struct {
 type BackendManager struct {
 	mu         sync.Mutex
 	cmd        *exec.Cmd
+	exitCh     chan struct{} // 当前 cmd 的退出通道，由 cmd.Wait 关闭；随进程替换
 	port       int
+	lastPort   int // 最近一次启动使用的端口；stopCurrent 后仍保留，用于端口复用等待
 	generation atomic.Uint64
 	stderrTail []string
 	tailMu     sync.Mutex
@@ -90,6 +96,11 @@ type BackendManager struct {
 	restartReq chan restartRequest
 	// supervised 标记监督循环是否在运行；未运行时 Restart 退化为串行 Stop+Start。
 	supervised atomic.Bool
+	// done 在监督循环退出后关闭，退出流程据此等待后端清理完成。
+	done     chan struct{}
+	doneOnce sync.Once
+	// onFailure 在连续启动失败达到阈值时回调一次（由监督循环串行调用）。
+	onFailure func(error)
 }
 
 // NewBackendManager 创建一个后端管理器。
@@ -98,6 +109,29 @@ func NewBackendManager(backendPath, resourceDir string) *BackendManager {
 		backendPath: backendPath,
 		resourceDir: resourceDir,
 		restartReq:  make(chan restartRequest),
+		done:        make(chan struct{}),
+	}
+}
+
+// Done 返回监督循环退出时关闭的通道。
+func (m *BackendManager) Done() <-chan struct{} { return m.done }
+
+// Supervised 报告监督循环当前是否在运行。
+func (m *BackendManager) Supervised() bool { return m.supervised.Load() }
+
+// SetFailureNotifier 设置连续启动失败达到上限时的通知回调。
+func (m *BackendManager) SetFailureNotifier(fn func(error)) {
+	m.mu.Lock()
+	m.onFailure = fn
+	m.mu.Unlock()
+}
+
+func (m *BackendManager) notifyFailure(err error) {
+	m.mu.Lock()
+	fn := m.onFailure
+	m.mu.Unlock()
+	if fn != nil && err != nil {
+		fn(err)
 	}
 }
 
@@ -116,6 +150,7 @@ func backendBinaryName() string {
 // resourceDir 来自 mygo.App.Path(mygo.PathResources)：
 //   - 打包后 macOS 为 <App>.app/Contents/Resources，Windows/Linux 为安装目录；
 //   - go run / go test 下为项目 resources/ 目录。
+//
 // 必须优先于 exe 相对路径，否则 macOS app bundle 中找不到后端。
 func findBackendPath(explicit, resourceDir string) (string, error) {
 	name := backendBinaryName()
@@ -171,8 +206,9 @@ func isPortAvailable(port int) bool {
 		_ = ln6.Close()
 	}
 
-	// 有已建立连接才证明真有监听者；超时/拒绝一律视为无监听。
-	// （空闲端口在防火墙下也可能超时，不能把超时当占用。）
+	// 带 SO_REUSEADDR 时通配地址绑定可能成功而具体地址（127.0.0.1）仍有监听者，
+	// 用实际连接再确认：有已建立连接才证明真有监听者；超时/拒绝一律视为无监听
+	// （空闲端口在防火墙下也可能超时，不能把超时当占用）。
 	for _, host := range []string{"127.0.0.1", "::1"} {
 		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)), probeTimeout)
 		if err == nil {
@@ -183,9 +219,12 @@ func isPortAvailable(port int) bool {
 	return true
 }
 
-// pickAvailablePort 先试首选端口，再随机试高位端口。
-func pickAvailablePort() (int, error) {
+// pickAvailablePort 先试首选端口，再随机试高位端口；ctx 取消时尽快返回。
+func pickAvailablePort(ctx context.Context) (int, error) {
 	for _, p := range preferredPorts {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if isPortAvailable(p) {
 			return p, nil
 		}
@@ -193,6 +232,9 @@ func pickAvailablePort() (int, error) {
 	r := rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(os.Getpid())))
 	span := 65535 - ephemeralMin + 1
 	for i := 0; i < ephemeralTries; i++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		p := ephemeralMin + r.Intn(span)
 		if isPortAvailable(p) {
 			return p, nil
@@ -229,30 +271,36 @@ func checkBackendHealth(port int) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
-// waitForBackendReady 阻塞等待后端就绪，generation 用于识别等待期间后端是否被替换。
-func (m *BackendManager) waitForBackendReady(ctx context.Context, port int, gen uint64) bool {
+// waitForBackendReady 阻塞等待后端就绪。generation 用于识别等待期间后端是否被替换。
+// 返回 (true, nil) 表示就绪；若等待期间收到手动重启请求，返回 (false, &req)，
+// 由监督循环停止当前启动中的进程并优先处理该请求。
+func (m *BackendManager) waitForBackendReady(ctx context.Context, port int, gen uint64, restartReq <-chan restartRequest) (bool, *restartRequest) {
 	ticker := time.NewTicker(healthPollInterval)
 	defer ticker.Stop()
 	start := time.Now()
 	lastLog := start
 
 	for {
+		if ctx.Err() != nil {
+			return false, nil
+		}
 		// 等待期间后端被替换 -> 交给新的等待流程处理。
 		if gen != 0 && m.generation.Load() != gen {
-			return false
+			return false, nil
 		}
 		if m.processExited() {
-			return false
+			return false, nil
 		}
 		if checkBackendHealth(port) {
 			if m.processExited() {
-				return false
+				return false, nil
 			}
 			log.Printf("[backend] ready on port %d after %s", port, time.Since(start).Round(time.Millisecond))
-			return true
+			return true, nil
 		}
 		if time.Since(start) >= healthTimeout {
-			return false
+			log.Printf("[backend] port %d did not become healthy within %s", port, healthTimeout)
+			return false, nil
 		}
 		if time.Since(lastLog) >= 5*time.Second {
 			lastLog = time.Now()
@@ -260,8 +308,10 @@ func (m *BackendManager) waitForBackendReady(ctx context.Context, port int, gen 
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return false, nil
 		case <-ticker.C:
+		case req := <-restartReq:
+			return false, &req
 		}
 	}
 }
@@ -269,58 +319,58 @@ func (m *BackendManager) waitForBackendReady(ctx context.Context, port int, gen 
 // processExited 报告当前子进程是否已退出。
 func (m *BackendManager) processExited() bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.cmd == nil || m.cmd.Process == nil {
+	cmd, ch := m.cmd, m.exitCh
+	m.mu.Unlock()
+	if cmd == nil || cmd.Process == nil || ch == nil {
 		return true
 	}
 	select {
-	case <-backendExitChan(m.cmd):
+	case <-ch:
 		return true
 	default:
 		return false
 	}
 }
 
-// cmd -> exit channel 的全局映射。条目由 start 时注册，进程退出时仅关闭通道、
-// 不删除条目：删除会让随后对 backendExitChan 的调用新建一个永不关闭的通道，
-// 导致监督循环永久阻塞。进程数量有限，保留条目的开销可忽略。
-var (
-	exitChansMu sync.Mutex
-	exitChans   = map[*exec.Cmd]chan struct{}{}
-)
-
-func backendExitChan(cmd *exec.Cmd) chan struct{} {
-	if cmd == nil {
+// exitChanForGeneration 返回当前进程（若仍是 gen 代）的退出通道。
+func (m *BackendManager) exitChanForGeneration(gen uint64) <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cmd == nil || m.exitCh == nil || m.generation.Load() != gen {
 		return nil
 	}
-	exitChansMu.Lock()
-	defer exitChansMu.Unlock()
-	ch, ok := exitChans[cmd]
-	if !ok {
-		ch = make(chan struct{})
-		exitChans[cmd] = ch
-	}
-	return ch
+	return m.exitCh
 }
 
 // Start 启动后端（不等待就绪）。返回端口与 generation。
+// ctx 取消时在探测/启动前返回 ctx.Err()，避免退出过程中再拉起新进程。
 func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	path, err := findBackendPath(m.backendPath, m.resourceDir)
 	if err != nil {
 		return 0, 0, err
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 
-	port, err := pickAvailablePort()
+	port, err := pickAvailablePort(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
 
-	// 新端口恰好复用旧端口时，先等旧进程完全释放再启动替身。
+	// 新端口恰好复用上一次的端口时，先等旧进程完全释放再启动替身。
+	// 使用 lastPort 而非 port：stopCurrent 会把 port 清零，但旧进程刚用过的端口不变。
 	m.mu.Lock()
-	oldPort := m.port
+	prevPort := m.lastPort
 	m.mu.Unlock()
-	if oldPort != 0 && oldPort == port {
+	if prevPort != 0 && prevPort == port {
 		waitForPortRelease(port, portReleaseBudget)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
 	}
 
 	cmd := exec.Command(path, "server", "--port", fmt.Sprintf("%d", port))
@@ -345,19 +395,23 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 		return 0, 0, err
 	}
 
-	m.mu.Lock()
 	m.clearStderrTail()
-	m.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	if err := cmd.Start(); err != nil {
 		return 0, 0, fmt.Errorf("spawn backend %s: %w", path, err)
 	}
 
+	exitCh := make(chan struct{})
+	gen := m.generation.Add(1)
 	m.mu.Lock()
 	m.cmd = cmd
+	m.exitCh = exitCh
 	m.port = port
+	m.lastPort = port
 	m.mu.Unlock()
-	gen := m.generation.Add(1)
 
 	log.Printf("[backend] spawned PID %d on port %d (%s)", cmd.Process.Pid, port, path)
 
@@ -368,7 +422,6 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 	go m.drainPipes(stdout, stderr)
 
 	// 监视进程退出：仅负责关闭退出通道，重启决策统一由监督循环负责。
-	exitCh := backendExitChan(cmd)
 	go func(c *exec.Cmd, g uint64, ch chan struct{}) {
 		_ = c.Wait()
 		close(ch)
@@ -383,20 +436,63 @@ func (m *BackendManager) drainPipes(stdout, stderr io.Reader) {
 	var wg sync.WaitGroup
 	consume := func(r io.Reader, prefix string) {
 		defer wg.Done()
-		scanner := bufio.NewScanner(r)
-		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
-			log.Printf("[backend:%s] %s", prefix, line)
-			if prefix == "stderr" {
-				m.rememberStderrLine(line)
-			}
-		}
+		m.consumePipe(r, prefix)
 	}
 	wg.Add(2)
 	go consume(stdout, "stdout")
 	go consume(stderr, "stderr")
 	wg.Wait()
+}
+
+// consumePipe 逐行读取管道并记录日志。
+// 使用 bufio.Reader.ReadSlice 而不是 bufio.Scanner：超长行不会中断读取
+// （Scanner 遇 ErrTooLong 会永久停止，导致管道写满、后端阻塞），
+// 超过 maxBackendLine 的行只保留前缀并标记截断，其余内容继续丢弃排水。
+func (m *BackendManager) consumePipe(r io.Reader, prefix string) {
+	br := bufio.NewReaderSize(r, 32*1024)
+	buf := make([]byte, 0, 4096)
+	truncated := false
+
+	flush := func() {
+		line := strings.TrimRight(string(buf), "\r\n")
+		if truncated {
+			line += " …(truncated)"
+		}
+		log.Printf("[backend:%s] %s", prefix, line)
+		if prefix == "stderr" {
+			m.rememberStderrLine(line)
+		}
+		buf = buf[:0]
+		truncated = false
+	}
+
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			if remaining := maxBackendLine - len(buf); remaining > 0 {
+				if len(frag) > remaining {
+					buf = append(buf, frag[:remaining]...)
+					truncated = true
+				} else {
+					buf = append(buf, frag...)
+				}
+			} else {
+				truncated = true
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if len(buf) > 0 || truncated {
+			flush()
+		}
+		if err != nil {
+			if err != io.EOF {
+				log.Printf("[backend:%s] pipe read error: %v", prefix, err)
+			}
+			return
+		}
+	}
 }
 
 func (m *BackendManager) rememberStderrLine(line string) {
@@ -438,43 +534,50 @@ func (m *BackendManager) Stop() {
 func (m *BackendManager) stopCurrent() {
 	m.mu.Lock()
 	cmd := m.cmd
+	ch := m.exitCh
 	m.cmd = nil
+	m.exitCh = nil
 	m.port = 0
 	m.mu.Unlock()
-	m.stopCmd(cmd)
+	m.stopCmd(cmd, ch)
 }
 
-// stopCmd 优雅停止给定进程：先发信号，阻塞等待 stopGracePeriod，
-// 超时再强杀整个进程树。这里必须是阻塞等待（带 timeout），
-// 原先的 select+default 会立即走强杀分支，使宽限期形同虚设。
-func (m *BackendManager) stopCmd(cmd *exec.Cmd) {
+// stopCmd 停止给定进程：先发信号并阻塞等待退出通道，
+// 超时再强杀整个进程树，并短暂等待其被回收。
+func (m *BackendManager) stopCmd(cmd *exec.Cmd, exited <-chan struct{}) {
 	if cmd == nil || cmd.Process == nil {
 		return
+	}
+	if exited == nil {
+		exited = make(chan struct{})
 	}
 	pid := cmd.Process.Pid
 	log.Printf("[backend] stopping PID %d", pid)
 
-	ch := backendExitChan(cmd)
 	signalGraceful(cmd)
 
 	select {
-	case <-ch:
-		log.Printf("[backend] PID %d stopped gracefully", pid)
+	case <-exited:
+		log.Printf("[backend] PID %d stopped", pid)
 	case <-time.After(stopGracePeriod):
 		log.Printf("[backend] PID %d did not exit within %s, force killing process tree", pid, stopGracePeriod)
 		killProcessTree(cmd)
+		select {
+		case <-exited:
+		case <-time.After(time.Second):
+			log.Printf("[backend] PID %d still not reaped after force kill", pid)
+		}
 	}
 }
 
-// Restart 请求监督循环重启后端并返回新端口与 generation。
-// 监督循环未运行时退化为串行 Stop + 等待端口释放 + Start。
+// Restart 请求监督循环重启后端并返回新端口与 generation（就绪后返回）。
+// 监督循环未运行时退化为串行 Stop + Start。
 func (m *BackendManager) Restart(ctx context.Context) (int, uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	if !m.supervised.Load() {
-		m.mu.Lock()
-		oldPort := m.port
-		m.mu.Unlock()
 		m.Stop()
-		waitForPortRelease(oldPort, portReleaseBudget)
 		return m.Start(ctx)
 	}
 
@@ -497,53 +600,113 @@ func (m *BackendManager) Restart(ctx context.Context) (int, uint64, error) {
 //
 // 所有 Start 都发生在本 goroutine；外部重启请求通过 restartReq 汇入此处串行处理。
 func (m *BackendManager) RunSupervised(ctx context.Context, onReady func(port int)) {
-	m.supervised.Store(true)
-	defer m.supervised.Store(false)
+	if !m.supervised.CompareAndSwap(false, true) {
+		log.Printf("[backend] RunSupervised already running")
+		return
+	}
+	defer func() {
+		m.supervised.Store(false)
+		m.doneOnce.Do(func() { close(m.done) })
+	}()
 
-	attempt := 0
-	var pendingRestart *restartRequest
-	for {
-		if ctx.Err() != nil {
-			if pendingRestart != nil && pendingRestart.result != nil {
-				pendingRestart.result <- restartResult{err: ctx.Err()}
-				pendingRestart = nil
+	failStreak := 0   // 当前连续失败次数（就绪后清零），决定退避时长
+	notified := false // 本轮连续失败是否已通知用户
+	var pending *restartRequest
+
+	reply := func(pr *restartRequest, res restartResult) {
+		if pr != nil && pr.result != nil {
+			select {
+			case pr.result <- res:
+			default:
 			}
+		}
+	}
+
+	// backoff 记录一次失败、达阈值时通知一次，并等待退避时间。
+	// 返回 false 表示 ctx 已取消，调用方应清理后退出。
+	backoff := func(phase string, cause error) bool {
+		delay := restartDelay(failStreak)
+		if failStreak < maxRestartTries {
+			failStreak++
+		}
+		if cause != nil {
+			log.Printf("[backend] %s: %v; retrying in %s", phase, cause, delay)
+		} else {
+			log.Printf("[backend] %s; retrying in %s", phase, delay)
+		}
+		if failStreak >= maxRestartTries && !notified {
+			notified = true
+			m.notifyFailure(cause)
+		}
+		return sleepCtx(ctx, delay)
+	}
+
+	stopAndExit := func(pr *restartRequest, cause error) {
+		m.Stop()
+		reply(pr, restartResult{err: cause})
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			stopAndExit(pending, err)
+			pending = nil
 			return
 		}
 
 		port, gen, err := m.Start(ctx)
-		if pendingRestart != nil {
-			if pendingRestart.result != nil {
-				pendingRestart.result <- restartResult{port: port, gen: gen, err: err}
-			}
-			pendingRestart = nil
-		}
 		if err != nil {
-			log.Printf("[backend] start failed: %v; retrying in %s", err, restartDelay(attempt))
-			if !sleepCtx(ctx, restartDelay(attempt)) {
+			reply(pending, restartResult{err: err})
+			pending = nil
+			if !backoff("start failed", err) {
+				stopAndExit(nil, ctx.Err())
 				return
-			}
-			if attempt < maxRestartTries {
-				attempt++
 			}
 			continue
 		}
 
-		if m.waitForBackendReady(ctx, port, gen) {
-			attempt = 0
-			log.Printf("[backend] backend ready, notifying UI on port %d", port)
-			if onReady != nil {
-				onReady(port)
-			}
-		} else if ctx.Err() == nil {
-			log.Printf("[backend] backend did not become ready on port %d", port)
+		ready, reqDuringStart := m.waitForBackendReady(ctx, port, gen, m.restartReq)
+		if reqDuringStart != nil {
+			// 启动尚未就绪时收到手动重启：放弃本次启动，改由新请求驱动。
+			reply(pending, restartResult{err: errors.New("backend restart superseded")})
+			m.stopCurrent()
+			pending = reqDuringStart
+			continue
 		}
 
-		ch := backendExitChanFromGeneration(m, gen)
+		if !ready {
+			cause := fmt.Errorf("backend did not become ready on port %d within %s", port, healthTimeout)
+			if m.processExited() {
+				cause = fmt.Errorf("backend exited before becoming ready on port %d", port)
+			}
+			// 关键：进程可能还活着但 /health 一直失败，必须主动停止，不能等它自己退出。
+			m.stopCurrent()
+			reply(pending, restartResult{err: cause})
+			pending = nil
+			if err := ctx.Err(); err != nil {
+				stopAndExit(nil, err)
+				return
+			}
+			if !backoff("backend not ready", cause) {
+				stopAndExit(nil, ctx.Err())
+				return
+			}
+			continue
+		}
+
+		failStreak = 0
+		notified = false
+		log.Printf("[backend] backend ready, notifying UI on port %d", port)
+		if onReady != nil {
+			onReady(port)
+		}
+		reply(pending, restartResult{port: port, gen: gen})
+		pending = nil
+
+		ch := m.exitChanForGeneration(gen)
 		if ch == nil {
-			// 当前进程已被替换；正常路径下只有本循环的重启分支会造成，
-			// 而该分支直接 continue，不会走到这里。防御性等待后重试。
+			// 当前进程已被替换（正常路径不会发生）；防御性重试。
 			if !sleepCtx(ctx, time.Second) {
+				stopAndExit(nil, ctx.Err())
 				return
 			}
 			continue
@@ -551,41 +714,27 @@ func (m *BackendManager) RunSupervised(ctx context.Context, onReady func(port in
 
 		select {
 		case <-ctx.Done():
-			m.Stop()
+			stopAndExit(pending, ctx.Err())
 			return
 		case req := <-m.restartReq:
 			// 手动重启：在同一 goroutine 内串行停止，下一轮循环顶部统一 Start，
 			// 杜绝与监督循环并发 Start 造成的双后端。
 			m.stopCurrent()
-			pendingRestart = &req
+			pending = &req
 			continue
 		case <-ch:
 			// 进程意外退出，下面走退避重启。
 		}
 
 		if ctx.Err() != nil {
+			stopAndExit(nil, ctx.Err())
 			return
 		}
-		d := restartDelay(attempt)
-		log.Printf("[backend] backend exited; restarting in %s", d)
-		if !sleepCtx(ctx, d) {
+		if !backoff("backend exited", errors.New("backend exited unexpectedly")) {
+			stopAndExit(nil, ctx.Err())
 			return
 		}
-		if attempt < maxRestartTries {
-			attempt++
-		}
 	}
-}
-
-// backendExitChanFromGeneration 根据 generation 找到当前 cmd 的退出通道。
-func backendExitChanFromGeneration(m *BackendManager, gen uint64) <-chan struct{} {
-	m.mu.Lock()
-	cmd := m.cmd
-	m.mu.Unlock()
-	if cmd == nil || m.generation.Load() != gen {
-		return nil
-	}
-	return backendExitChan(cmd)
 }
 
 func restartDelay(attempt int) time.Duration {

@@ -71,13 +71,20 @@ jobs:
           node-version: "22"
 
       # 后端源码：build.sh 默认取 ../go-magic。CI 里 checkout 到同级目录。
+      # 固定到校验过的提交（可通过仓库 Variable 覆盖），同一 desktop tag 重复构建
+      # 得到相同的后端，避免随 go-magic main 漂移；实际提交号会写入关于信息。
       - name: Checkout go-magic 后端源码
         env:
           BACKEND_REPO: ${{ vars.BACKEND_REPO || 'magicwubiao/go-magic' }}
-          BACKEND_REF: ${{ vars.BACKEND_REF || 'main' }}
+          BACKEND_REF: ${{ vars.BACKEND_REF || '8f62c3bfbd8aca6043c6220b444f6220e33c6ac9' }}
         run: |
-          git clone --depth 1 --branch "$BACKEND_REF" \
-            "https://github.com/$BACKEND_REPO.git" "$GITHUB_WORKSPACE/../go-magic"
+          repo="$GITHUB_WORKSPACE/../go-magic"
+          rm -rf "$repo"
+          git init -q "$repo"
+          git -C "$repo" remote add origin "https://github.com/$BACKEND_REPO.git"
+          git -C "$repo" fetch --depth 1 origin "$BACKEND_REF"
+          git -C "$repo" checkout -q --detach FETCH_HEAD
+          echo "后端 $BACKEND_REPO @ $(git -C "$repo" rev-parse HEAD)"
 
       # 仅 Windows 行（Linux runner）需要 NSIS 与 osslsigncode。
       - name: 安装 NSIS/osslsigncode
@@ -123,8 +130,9 @@ jobs:
           rm "$RUNNER_TEMP/certificate.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
           security list-keychains -d user -s "$keychain" login.keychain
-          # 签名身份：优先用显式 secret，否则回退到 team id 拼出的前缀。
-          identity="${MACOS_SIGNING_IDENTITY:-$APPLE_TEAM_ID}"
+          # 签名身份：优先用显式 secret；否则沿用 mygo.config.ts 的 ad hoc "-"。
+          # 不能回退到 APPLE_TEAM_ID——Team ID 不是证书身份，会导致签名失败。
+          identity="${MACOS_SIGNING_IDENTITY:--}"
           echo "MACOS_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
           if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
             xcrun notarytool store-credentials notary --keychain "$keychain" \

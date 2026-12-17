@@ -23,6 +23,7 @@
 ├── scripts/
 │   └── build-backends.sh  # 后端多平台交叉编译
 ├── .github/workflows/
+│   ├── ci.yml          # push/PR 运行 go vet + go test（Linux/macOS/Windows）
 │   └── release.yml     # 打 tag 自动构建/签名/发布
 ├── secrets/            # [不入库] 更新签名私钥
 ├── resources/
@@ -77,7 +78,7 @@ go run github.com/egoist/mygo/cmd/mygo@v0.11.1 keygen -o secrets
 gh secret set MYGO_UPDATER_PRIVATE_KEY < secrets/mygo-update.key
 ```
 
-后端仓库地址可用 GitHub Variables `BACKEND_REPO`（默认 `magicwubiao/go-magic`）与 `BACKEND_REF`（默认 `main`）覆盖。
+后端仓库地址可用 GitHub Variables `BACKEND_REPO`（默认 `magicwubiao/go-magic`）与 `BACKEND_REF`（默认固定为已校验的提交 SHA，保证同一 tag 重复构建得到相同后端；可改成 tag/分支）覆盖。桌面壳关于对话框会显示实际使用的后端提交。
 
 ### 2. 打 tag 触发发布
 
@@ -102,10 +103,11 @@ git push origin v1.2.0
 2. 端口选择：优先 `5000 → 5001 → 5002`，否则随机高位端口（`49152+`）。
 3. 后端以 `<binary> server --port <port>` 启动，并设 `GOMAGIC_PORT` 环境变量。
 4. 后台轮询 `GET /health`，2xx 即就绪，窗口导航到 `http://127.0.0.1:<port>`。
+   单次启动等待超过 60 秒仍不就绪会主动停止该进程并退避重试；连续失败 5 次后弹窗提示原因、最近 stderr 与日志路径（仍会继续后台重试）。
 5. 后端定位优先级：显式路径 → mygo 资源目录（打包后 / go run 的 `resources/`）→ exe 相对目录 → PATH。平台专属后端由 mygo 按目标平台从 `resources/<os>-<arch>/` 合并。
-6. 外部链接（`http(s)`）用系统默认浏览器打开；仅本机回环地址（`localhost`/`127.0.0.1`/`::1`）留在窗口内，其他 host 即使端口相同也走系统浏览器。
+6. 外部链接仅白名单协议（`http`/`https`/`mailto`）用系统默认浏览器打开；其余导航一律拦截。仅“本机回环地址 + 当前后端端口”（及 `data:`/`mygo:` 自身页面）留在窗口内，其他 host 或本地端口都视为外部。
 7. 窗口位置/大小/最大化状态由 mygo 的 `StateKey: "main"` 自动持久化。
-8. 后端意外退出时指数退避自动重启。停止时先发信号并等待最多 3 秒优雅退出（仅 Unix），超时后强杀进程树；Windows 无 SIGTERM，直接终止并由 Job Object（`KILL_ON_JOB_CLOSE`）保证无孤儿。所有启动/重启由单一监督循环串行管理，避免重复起后端。
+8. 后端意外退出时指数退避自动重启。Unix 停止时先向进程组发 SIGTERM 并等待最多 3 秒，超时后 SIGKILL 整组；Windows 用 `taskkill /T /F` 结束整个进程树，并由 Job Object（`KILL_ON_JOB_CLOSE`）保证外壳退出时无孤儿。停止会等待子进程确认退出，退出菜单/系统退出会等监督循环清理完毕。所有启动/重启由单一监督循环串行管理，手动重启（`Ctrl+Alt+B`）在后台异步执行，就绪后才返回结果。
 
 ## 全局快捷键
 
@@ -121,8 +123,18 @@ git push origin v1.2.0
 | `Ctrl+Alt+U` | 检查更新 |
 | `Ctrl+Alt+Q` | 退出 |
 
-> 说明：应用内自更新由 mygo 的签名更新机制（update manifest）负责；`Ctrl+Alt+U` 目前打开 releases 页面，后续可接入 Sparkle 风格更新窗口。
+> 说明：`Ctrl+Alt+U` 触发应用内签名自动更新（检查、确认下载、校验签名安装后重启）；开发构建或未配置更新源时降级为打开 releases 页面。`Ctrl+Alt+Q` 走正常退出流程（触发后端清理）。
 
 ## 日志
 
-日志同时输出到 stderr 与 `<exe 目录>/logs/go-magic-desktop.log`，可用 `GOMAGIC_LOG_DIR` 覆盖。
+日志同时写入 `mygo.PathLogs` 下的 `go-magic-desktop.log` 与 stderr（文件优先），单文件超过 5 MiB 轮转为 `.old`：
+
+- macOS：`~/Library/Logs/Go Magic/go-magic-desktop.log`
+- Linux：`~/.config/Go Magic/logs/go-magic-desktop.log`
+- Windows：`%AppData%\Go Magic\logs\go-magic-desktop.log`
+
+可用 `GOMAGIC_LOG_DIR` 覆盖目录；`Ctrl+Alt+L` 打开实际日志目录。
+
+## 测试
+
+`go test ./...` / `go vet ./...` 由 `.github/workflows/ci.yml` 在每次 push 与 PR 上跨 Linux/macOS/Windows 运行；发布 workflow 仍只在 tag 时触发。

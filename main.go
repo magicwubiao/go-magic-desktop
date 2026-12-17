@@ -9,8 +9,10 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -28,29 +30,33 @@ import (
 
 const (
 	docsURL     = "https://magictech.cc/docs.html"
-	releasesURL = "https://github.com/magicwubiao/magic-desktop/releases"
+	releasesURL = "https://github.com/magicwubiao/go-magic-desktop/releases"
 )
 
 var (
-	appVersion = "dev" // 由构建脚本 -ldflags 注入
-	gitCommit  = "unknown"
-	buildTime  = "unknown"
+	appVersion    = "dev" // 由构建脚本 -ldflags 注入
+	gitCommit     = "unknown"
+	buildTime     = "unknown"
+	backendCommit = "unknown" // go-magic 后端源码提交，构建脚本注入
 )
 
 func main() {
-	// 日志同时写文件（stdout 由 mygo 运行器捕获）。
-	initLogging()
-	defer closeLogging()
-
-	// 应用元数据：go run 下用 SetName/SetVersion 兜底（mygo.json 在打包时生效）。
+	// 应用元数据：先设置名称，保证 mygo.PathLogs 等路径基于最终应用名。
 	mygo.App.SetName("Go Magic")
 	mygo.App.SetVersion(appVersion)
+
+	// 日志同时写文件与 stderr；文件位于 mygo.PathLogs。
+	initLogging()
+	defer closeLogging()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	resourceDir := resolveResourceDir()
 	backendMgr := NewBackendManager("", resourceDir)
+	backendMgr.SetFailureNotifier(func(err error) {
+		showMessage("后端启动失败", formatBackendFailure(backendMgr, err))
+	})
 
 	// 全局可访问的 UI 句柄（mygo 的窗口方法可从任意 goroutine 调用）。
 	var (
@@ -80,15 +86,25 @@ func main() {
 	}
 
 	// 后端就绪回调：通知 UI；若窗口已销毁则忽略。
+	// 导航投递到独立 goroutine：mygo 的窗口调用会同步等待主线程，
+	// 若监督循环直接调用，主线程正在 OnBeforeQuit 等监督循环结束时会造成互相等待。
 	onReady := func(port int) {
-		navigateToBackend(port)
+		go navigateToBackend(port)
 	}
 
-	// 退出时优雅停止后端。
+	// 退出时优雅停止后端，并等待监督循环完成清理（避免取消与 Start 竞态留下孤儿进程）。
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		log.Printf("[app] quitting, stopping backend")
 		cancel()
 		backendMgr.Stop()
+		if backendMgr.Supervised() {
+			select {
+			case <-backendMgr.Done():
+			case <-time.After(stopGracePeriod + 2*time.Second):
+				log.Printf("[app] backend supervisor did not stop in time; stopping again")
+				backendMgr.Stop()
+			}
+		}
 	})
 
 	mygo.App.WhenReady(func() {
@@ -113,20 +129,22 @@ func main() {
 			if isInternalURL(e.URL, backendMgr.Port()) {
 				return
 			}
-			if u, err := url.Parse(e.URL); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-				e.PreventDefault()
-				go func() {
-					if err := mygo.Shell.OpenExternal(e.URL); err != nil {
-						log.Printf("[ui] open external %q: %v", e.URL, err)
-					}
-				}()
+			// 非内部导航一律拦截；仅白名单外部协议交给系统处理，
+			// 避免 file:/ms-msdt:/自定义 scheme 落入 WebView 或系统协议处理器。
+			e.PreventDefault()
+			if isSafeExternalURL(e.URL) {
+				go openExternal(e.URL)
+			} else {
+				log.Printf("[ui] blocked navigation to %q", e.URL)
 			}
 		})
 
-		// target=_blank / window.open：一律用系统浏览器打开，不新开应用窗口。
+		// target=_blank / window.open：仅安全外部链接交给系统浏览器，不新开应用窗口。
 		win.Page().SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
-			if req.URL != "" {
-				go func() { _ = mygo.Shell.OpenExternal(req.URL) }()
+			if isSafeExternalURL(req.URL) {
+				go openExternal(req.URL)
+			} else if req.URL != "" {
+				log.Printf("[ui] blocked popup to %q", req.URL)
 			}
 			return nil
 		})
@@ -141,22 +159,71 @@ func main() {
 }
 
 // isInternalURL 判断 URL 是否属于本地后端或应用自身页面。
-// 仅放行本机回环地址；不再按端口放行任意 host，否则构造
-// http://任意域名:<后端端口> 的链接会在 WebView 内被加载。
-func isInternalURL(raw string, _ int) bool {
+// 仅放行：应用内 data:/mygo: 页面、同源相对路径，以及“回环 host + 当前后端端口”。
+// 不再按 host 宽松放行任意端口：否则本机其他服务会被加载进 WebView；
+// 协议相对 URL（//host/...）也不属于应用内路径。
+func isInternalURL(raw string, backendPort int) bool {
+	if raw == "" {
+		return false
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return false
 	}
-	// 应用内页面 / data URL
-	if u.Scheme == "" || u.Scheme == "data" || u.Scheme == "mygo" {
+	switch u.Scheme {
+	case "data", "mygo":
+		return true
+	case "":
+		// 仅允许同源相对路径；协议相对 URL（//host/...）属于外部地址。
+		return !strings.HasPrefix(raw, "//") && u.Host == ""
+	case "http", "https":
+	default:
+		return false
+	}
+	if backendPort <= 0 || !isLoopbackHost(u.Hostname()) {
+		return false
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port == backendPort
+}
+
+func isLoopbackHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "localhost", "127.0.0.1", "::1":
 		return true
 	}
-	host := u.Hostname()
-	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
-		return true // 仅本机回环地址留在窗口内
-	}
 	return false
+}
+
+// isSafeExternalURL 只允许交给系统处理的外部协议白名单。
+func isSafeExternalURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return u.Host != ""
+	case "mailto":
+		return u.Opaque != "" || u.Path != ""
+	default:
+		return false
+	}
+}
+
+// openExternal 只打开白名单外部链接，失败仅记录日志。
+func openExternal(raw string) {
+	if !isSafeExternalURL(raw) {
+		log.Printf("[ui] refused to open unsafe URL %q", raw)
+		return
+	}
+	if err := mygo.Shell.OpenExternal(raw); err != nil {
+		log.Printf("[ui] open external %q: %v", raw, err)
+	}
 }
 
 // splashURL 返回一个内嵌的启动页（data URL，无外部资源依赖）。
@@ -190,8 +257,8 @@ func resolveResourceDir() string {
 
 // aboutText 生成关于对话框文本。
 func aboutText() string {
-	return fmt.Sprintf("Go Magic Desktop (mygo)\n\n版本: %s\nGit 提交: %s\n构建时间: %s\nGo: %s\n平台: %s/%s",
-		appVersion, gitCommit, buildTime, goVersion(), runtime.GOOS, runtime.GOARCH)
+	return fmt.Sprintf("Go Magic Desktop (mygo)\n\n版本: %s\nGit 提交: %s\n构建时间: %s\n后端提交: %s\nGo: %s\n平台: %s/%s",
+		appVersion, gitCommit, buildTime, backendCommit, goVersion(), runtime.GOOS, runtime.GOARCH)
 }
 
 func goVersion() string {
@@ -219,30 +286,35 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 			}
 		}},
 		{"Ctrl+Alt+B", "重启后端", func() {
-			port, gen, err := backendMgr.Restart(ctx)
-			if err != nil {
-				showMessage("重启后端失败", err.Error())
-				return
-			}
-			log.Printf("[shortcut] backend restarted on port %d (gen %d)", port, gen)
+			// 快捷键回调在主线程执行：重启需等待就绪/优雅停止，必须异步避免冻结 UI。
+			go func() {
+				port, gen, err := backendMgr.Restart(ctx)
+				if err != nil {
+					log.Printf("[shortcut] backend restart failed: %v", err)
+					showMessage("重启后端失败", err.Error())
+					return
+				}
+				log.Printf("[shortcut] backend restarted on port %d (gen %d)", port, gen)
+			}()
 		}},
 		{"Ctrl+Alt+I", "关于", func() {
 			showMessage("关于 Go Magic", aboutText())
 		}},
 		{"Ctrl+Alt+L", "打开日志目录", func() {
-			openAppDir(mygo.PathLogs)
+			openLogDir()
 		}},
 		{"Ctrl+Alt+D", "打开数据目录", func() {
 			openAppDir(mygo.PathAppData)
 		}},
 		{"Ctrl+Alt+H", "打开文档", func() {
-			go func() { _ = mygo.Shell.OpenExternal(docsURL) }()
+			go openExternal(docsURL)
 		}},
 		{"Ctrl+Alt+U", "检查更新", func() {
 			checkForUpdates(ctx)
 		}},
 		{"Ctrl+Alt+Q", "退出", func() {
-			mygo.App.Exit(0)
+			// 必须走 Quit 触发 OnBeforeQuit；Exit 不触发退出事件，会跳过后端清理。
+			mygo.App.Quit()
 		}},
 	}
 
@@ -254,13 +326,21 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 	}
 }
 
+// updateCheckInProgress 防止重复触发检查更新。
+var updateCheckInProgress atomic.Bool
+
 // checkForUpdates 检查并安装签名更新（应用内自更新）。
 // 开发构建未启用更新或检查出错时，降级为打开 releases 页面。
 func checkForUpdates(ctx context.Context) {
+	if !updateCheckInProgress.CompareAndSwap(false, true) {
+		log.Printf("[update] update check already in progress")
+		return
+	}
 	go func() {
+		defer updateCheckInProgress.Store(false)
 		if !mygo.Updater.Enabled() {
 			log.Printf("[update] updates disabled in this build; opening releases page")
-			_ = mygo.Shell.OpenExternal(releasesURL)
+			openExternal(releasesURL)
 			return
 		}
 
@@ -308,7 +388,12 @@ func checkForUpdates(ctx context.Context) {
 			return
 		}
 
-		showMessage("更新已就绪", "新版本已安装，应用将重新启动。")
+		// 同步等待用户确认后再重启，避免异步提示框被 Relaunch 立即吞掉而看不到。
+		_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+			Type:    mygo.MessageInfo,
+			Title:   "更新已就绪",
+			Message: "新版本已安装，点击“确定”后应用将重新启动。",
+		})
 		mygo.App.Relaunch()
 	}()
 }
@@ -339,4 +424,38 @@ func openAppDir(name mygo.PathName) {
 			log.Printf("[app] open %s: %v", dir, err)
 		}
 	}()
+}
+
+// openLogDir 打开实际写入日志的目录（与 logging.go 的 logDir 保持一致）。
+func openLogDir() {
+	dir := logDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Printf("[app] mkdir %s: %v", dir, err)
+	}
+	go func() {
+		if err := mygo.Shell.OpenPath(dir); err != nil {
+			log.Printf("[app] open %s: %v", dir, err)
+		}
+	}()
+}
+
+// formatBackendFailure 组装连续启动失败时的用户提示（原因 + 最近 stderr + 日志路径）。
+func formatBackendFailure(mgr *BackendManager, err error) string {
+	var b strings.Builder
+	b.WriteString("后端启动失败：\n")
+	b.WriteString(err.Error())
+	b.WriteString("\n\n应用会继续自动重试。")
+	tail := mgr.StderrTail()
+	if len(tail) > 10 {
+		tail = tail[len(tail)-10:]
+	}
+	if len(tail) > 0 {
+		b.WriteString("\n\n最近 stderr 输出：\n")
+		b.WriteString(strings.Join(tail, "\n"))
+	}
+	if lp := logFilePath(); lp != "" {
+		b.WriteString("\n\n完整日志：")
+		b.WriteString(lp)
+	}
+	return b.String()
 }

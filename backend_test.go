@@ -44,9 +44,15 @@ func runHelperBackend(mode string) {
 		}
 	}
 	mux := http.NewServeMux()
+	status := http.StatusOK
+	body := "ok"
+	if mode == "unhealthy" {
+		status = http.StatusServiceUnavailable
+		body = "starting"
+	}
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
 	})
 	if err := http.ListenAndServe("127.0.0.1:"+port, mux); err != nil {
 		os.Exit(3)
@@ -60,21 +66,52 @@ func TestIsInternalURL(t *testing.T) {
 		want bool
 	}{
 		{"data:text/html,hi", 0, true},
-		{"/local/page", 0, true},
+		{"/local/page", 5000, true},
+		{"mygo://localhost/index.html", 5000, true},
 		{"http://127.0.0.1:5000/", 5000, true},
 		{"http://localhost:5000/chat", 5000, true},
 		{"http://[::1]:5000/", 5000, true},
+		{"http://127.0.0.1:8080/", 5000, false}, // 非后端端口的本机服务不得在窗口内加载
+		{"http://localhost:8080/", 5000, false},
+		{"http://127.0.0.1:5000/", 0, false}, // 后端未就绪（端口 0）时不内部放行
+		{"http://127.0.0.1/", 5000, false},   // 缺省端口不是后端端口
 		{"https://example.com/", 5000, false},
 		{"http://192.168.1.5:5000/", 5000, false}, // 非回环地址，即使端口相同也走外部浏览器
 		{"http://192.168.1.5:8080/", 5000, false},
 		{"http://evil.example.com:5000/", 5000, false}, // 构造同端口域名不得在 WebView 内加载
-		{"file:///etc/passwd", 0, false},
+		{"//evil.example.com/path", 5000, false},       // 协议相对 URL 属于外部地址
+		{"file:///etc/passwd", 5000, false},
+		{"ms-msdt:/id", 5000, false},
+		{"javascript:alert(1)", 5000, false},
 		{"not a url %%", 0, false},
 	}
 	for _, tt := range tests {
 		got := isInternalURL(tt.url, tt.port)
 		if got != tt.want {
 			t.Errorf("isInternalURL(%q, %d) = %v, want %v", tt.url, tt.port, got, tt.want)
+		}
+	}
+}
+
+func TestIsSafeExternalURL(t *testing.T) {
+	tests := []struct {
+		url  string
+		want bool
+	}{
+		{"https://magictech.cc/docs.html", true},
+		{"http://127.0.0.1:8080/", true},
+		{"mailto:support@magictech.cc", true},
+		{"file:///etc/passwd", false},
+		{"ms-msdt:/id", false},
+		{"javascript:alert(1)", false},
+		{"smb://server/share", false},
+		{"//evil.example.com/", false},
+		{"not a url %%", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := isSafeExternalURL(tt.url); got != tt.want {
+			t.Errorf("isSafeExternalURL(%q) = %v, want %v", tt.url, got, tt.want)
 		}
 	}
 }
@@ -282,6 +319,113 @@ func splitLines(s string) []string {
 		out = append(out, s[start:])
 	}
 	return out
+}
+
+// TestUnhealthyBackendIsRestarted 回归：后端进程存活但 /health 持续非 2xx 时，
+// 监督循环必须在健康超时后主动停止并重启，而不是永久阻塞等待进程自己退出。
+func TestUnhealthyBackendIsRestarted(t *testing.T) {
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "pids.txt")
+	t.Setenv("GOMAGIC_TEST_HELPER", "unhealthy")
+	t.Setenv("GOMAGIC_TEST_PIDFILE", pidFile)
+
+	oldTimeout := healthTimeout
+	healthTimeout = 600 * time.Millisecond
+	defer func() { healthTimeout = oldTimeout }()
+
+	mgr := NewBackendManager(testBin, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ready := make(chan int, 1)
+	done := make(chan struct{})
+	go func() {
+		mgr.RunSupervised(ctx, func(port int) { ready <- port })
+		close(done)
+	}()
+
+	countPIDs := func() int {
+		data, err := os.ReadFile(pidFile)
+		if err != nil {
+			return 0
+		}
+		n := 0
+		for _, line := range splitLines(string(data)) {
+			if line != "" {
+				n++
+			}
+		}
+		return n
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	for countPIDs() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("unhealthy backend was not restarted: only %d process started", countPIDs())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	select {
+	case p := <-ready:
+		t.Fatalf("unhealthy backend must not be reported ready (port %d)", p)
+	default:
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("supervisor did not stop after context cancellation")
+	}
+}
+
+// TestRestartWaitsForReady 验证 Restart 只在新后端就绪后才返回成功。
+func TestRestartWaitsForReady(t *testing.T) {
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOMAGIC_TEST_HELPER", "1")
+
+	mgr := NewBackendManager(testBin, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ready := make(chan int, 8)
+	done := make(chan struct{})
+	go func() {
+		mgr.RunSupervised(ctx, func(port int) { ready <- port })
+		close(done)
+	}()
+	select {
+	case <-ready:
+	case <-time.After(20 * time.Second):
+		t.Fatal("backend did not become ready")
+	}
+
+	port, _, err := mgr.Restart(ctx)
+	if err != nil {
+		t.Fatalf("Restart failed: %v", err)
+	}
+	// Restart 返回时后端必须已经可就绪探测（或已触发 onReady）。
+	if !checkBackendHealth(port) {
+		t.Errorf("backend on port %d is not healthy right after Restart returned", port)
+	}
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Error("onReady was not called before Restart returned")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("supervisor did not stop")
+	}
 }
 
 // TestStopWithoutProcess 验证空管理器 Stop 幂等、不 panic。

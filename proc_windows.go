@@ -82,22 +82,23 @@ func createBackendJob() (windows.Handle, error) {
 	return job, nil
 }
 
-// signalGraceful 在 Windows 上直接终止后端进程。
+// signalGraceful 在 Windows 上终止后端及其整个进程树。
 //
-// Windows 无 SIGTERM，向一个无控制台的子进程投递 Ctrl+Break 并不可靠
-// （需要额外的控制台分配），因此这里用 Kill。进程树中的子进程由随后
-// killProcessTree（taskkill /T /F）以及 Job Object 的 KILL_ON_JOB_CLOSE
-// 双重保证清理。注意：Windows 上不存在 Unix 那种"发信号后等待优雅退出"
-// 的阶段，宽限期只对响应信号的平台有意义。
+// Windows 无 SIGTERM，向无控制台的子进程投递 Ctrl+Break 并不可靠
+// （需要额外的控制台分配）。只用 Process.Kill 只能杀掉父进程，后端派生的
+// 子进程会跨重启残留；因此这里直接 taskkill /T /F 结束整棵进程树，
+// 再由随后等待退出通道确认父进程已退出。进程树中的子进程同时受
+// Job Object 的 KILL_ON_JOB_CLOSE 兜底（外壳退出时清理）。
 func signalGraceful(cmd *exec.Cmd) {
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
+	if cmd == nil || cmd.Process == nil {
+		return
 	}
+	killProcessTree(cmd)
 }
 
 // killProcessTree 终止后端及其所有子进程（taskkill /T /F）。
 func killProcessTree(cmd *exec.Cmd) {
-	if cmd.Process == nil {
+	if cmd == nil || cmd.Process == nil {
 		return
 	}
 	// /T 连同子进程，/F 强制。忽略错误：进程可能已经退出。

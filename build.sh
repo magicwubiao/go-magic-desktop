@@ -7,7 +7,7 @@
 #   ./build.sh release --upload    release 构建并上传到 GitHub draft release（需 secrets）
 #
 # 关键环境变量：
-#   VERSION                  应用版本（默认取 git tag，否则 mygo.json 的 version）
+#   VERSION                  应用版本（默认取 git tag，否则 mygo.config.ts 的 version）
 #   GO_MAGIC_DIR             go-magic 源码目录（默认 ../go-magic）
 #   MYGO_UPDATER_PRIVATE_KEY 更新签名私钥内容（release 启用签名更新时必需）
 #   WINDOWS_CERTIFICATE_FILE Windows .pfx 证书路径（启用 Authenticode 签名）
@@ -38,10 +38,12 @@ _version_from_git="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null | s
 VERSION="${VERSION:-${_version_from_git:-}}"
 GIT_COMMIT="$(git rev-parse --short=8 HEAD 2>/dev/null || echo unknown)"
 BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# 后端源码提交：写入关于信息，便于核对发布产物对应哪个 go-magic 版本。
+BACKEND_COMMIT="$(git -C "$GO_MAGIC_DIR" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)"
 # 让 main.go 里的 about 信息与发布版本一致。
-export MYGO_LDFLAGS="${MYGO_LDFLAGS:-}-X main.appVersion=${VERSION:-dev} -X main.gitCommit=${GIT_COMMIT:-unknown} -X main.buildTime=${BUILD_TIME}"
+export MYGO_LDFLAGS="${MYGO_LDFLAGS:-}-X main.appVersion=${VERSION:-dev} -X main.gitCommit=${GIT_COMMIT:-unknown} -X main.buildTime=${BUILD_TIME} -X main.backendCommit=${BACKEND_COMMIT:-unknown}"
 
-info "==> 版本 ${VERSION:-<config 默认>} (${GIT_COMMIT:-unknown})"
+info "==> 版本 ${VERSION:-<config 默认>} (${GIT_COMMIT:-unknown}) 后端 ${BACKEND_COMMIT:-unknown}"
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) EXT=".exe" ;;
@@ -70,7 +72,7 @@ if [ "$cmd" = "dev" ]; then
   fi
 
   info "==> [dev] 构建桌面壳 -> go-magic-desktop${EXT}"
-  go build -ldflags "-X main.appVersion=${VERSION:-dev} -X main.gitCommit=${GIT_COMMIT:-unknown} -X main.buildTime=${BUILD_TIME}" -o "go-magic-desktop${EXT}" .
+  go build -ldflags "-X main.appVersion=${VERSION:-dev} -X main.gitCommit=${GIT_COMMIT:-unknown} -X main.buildTime=${BUILD_TIME} -X main.backendCommit=${BACKEND_COMMIT:-unknown}" -o "go-magic-desktop${EXT}" .
   ok "==> 完成：go-magic-desktop${EXT}"
   exit 0
 fi
