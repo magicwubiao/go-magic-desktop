@@ -5,14 +5,15 @@ package main
 import (
 	"log"
 	"os/exec"
+	"strconv"
+	"sync"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// windowsSysProcAttr 创建后端进程时不弹控制台窗口，并放入独立的 Job Object
-// 以便 shell 意外退出时系统自动回收后端进程树。
+// windowsSysProcAttr 创建后端进程时不弹控制台窗口。
 func windowsSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
@@ -22,26 +23,50 @@ func windowsSysProcAttr() *syscall.SysProcAttr {
 // setUnixProcessGroup 在 Windows 上无需设置进程组（留空以统一调用点）。
 func setUnixProcessGroup(cmd *exec.Cmd) {}
 
-// attachJobObject 把后端进程放进一个 KILL_ON_JOB_CLOSE 的 Job Object。
+// ignoreTermSignal 在 Windows 上无需实现（无 SIGTERM 语义）。
+func ignoreTermSignal() {}
+
+// backendJob 是全局唯一的 Job Object：所有代次的后端进程都加入同一个 Job。
 //
-// 这样即便外壳被强制结束（崩溃、任务管理器结束进程、更新器重启），
-// 操作系统在关闭外壳句柄时也会自动终止 Job 内所有进程（后端及其子进程），
-// 避免后端变孤儿占着端口、导致下次启动换端口、登录态丢失。
-//
-// job 句柄刻意不关闭：由 OS 在外壳进程退出时关闭，作为触发条件。
+// 这样每次重启只需把新 PID assign 进来，而不是像旧实现那样每 Start 一次就
+// CreateJobObject 新建一个且永不关闭——那会随自动重启不断泄漏内核句柄。
+// Job 句柄刻意不关闭：外壳进程退出时 OS 关闭它，触发 KILL_ON_JOB_CLOSE，
+// 一次性回收 Job 内所有后端进程（含子进程），避免孤儿占端口。
+var (
+	backendJobOnce sync.Once
+	backendJob     windows.Handle
+	backendJobErr  error
+)
+
+// attachJobObject 把后端进程放进全局 kill-on-close Job Object。
 func attachJobObject(pid int) {
-	if err := attachJobObjectInner(pid); err != nil {
-		// 失败不阻断启动，仅记录；优雅退出路径仍会调用 stop_backend。
-		log.Printf("[backend] could not attach job object: %v", err)
+	backendJobOnce.Do(func() {
+		backendJob, backendJobErr = createBackendJob()
+	})
+	if backendJobErr != nil {
+		log.Printf("[backend] could not create job object: %v", backendJobErr)
+		return
 	}
+
+	procHandle, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		log.Printf("[backend] could not open process %d: %v", pid, err)
+		return
+	}
+	defer windows.CloseHandle(procHandle)
+
+	if err := windows.AssignProcessToJobObject(backendJob, procHandle); err != nil {
+		log.Printf("[backend] could not attach PID %d to job object: %v", pid, err)
+		return
+	}
+	log.Printf("[backend] attached PID %d to kill-on-close job object", pid)
 }
 
-func attachJobObjectInner(pid int) error {
+func createBackendJob() (windows.Handle, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
-
 	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 	_, err = windows.SetInformationJobObject(
@@ -51,27 +76,20 @@ func attachJobObjectInner(pid int) error {
 		uint32(unsafe.Sizeof(info)),
 	)
 	if err != nil {
-		return err
+		_ = windows.CloseHandle(job)
+		return 0, err
 	}
-
-	procHandle, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
-	if err != nil {
-		return err
-	}
-	defer windows.CloseHandle(procHandle)
-
-	if err := windows.AssignProcessToJobObject(job, procHandle); err != nil {
-		return err
-	}
-	log.Printf("[backend] attached PID %d to kill-on-close job object", pid)
-	return nil
+	return job, nil
 }
 
-// signalGraceful 先尝试用 Ctrl+Break 信号通知进程组优雅退出（Windows 上多数
-// Go 程序会响应）；若不支持则退化为 Kill。
+// signalGraceful 在 Windows 上直接终止后端进程。
+//
+// Windows 无 SIGTERM，向一个无控制台的子进程投递 Ctrl+Break 并不可靠
+// （需要额外的控制台分配），因此这里用 Kill。进程树中的子进程由随后
+// killProcessTree（taskkill /T /F）以及 Job Object 的 KILL_ON_JOB_CLOSE
+// 双重保证清理。注意：Windows 上不存在 Unix 那种"发信号后等待优雅退出"
+// 的阶段，宽限期只对响应信号的平台有意义。
 func signalGraceful(cmd *exec.Cmd) {
-	// Windows 没有 SIGTERM；SendCtrlBreak 需要额外的控制台分配，简单可靠起见
-	// 直接 Kill，随后 killProcessTree 负责清理子进程。
 	if cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
@@ -83,31 +101,9 @@ func killProcessTree(cmd *exec.Cmd) {
 		return
 	}
 	// /T 连同子进程，/F 强制。忽略错误：进程可能已经退出。
-	tk := exec.Command("taskkill", "/PID", itoa(cmd.Process.Pid), "/T", "/F")
+	tk := exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F")
 	// taskkill 是控制台程序；GUI 外壳（无控制台）直接启动它时，Windows 会临时
 	// 新建一个 conhost 窗口，表现为关闭时闪一下黑窗。CREATE_NO_WINDOW 抑制它。
 	tk.SysProcAttr = windowsSysProcAttr()
 	_ = tk.Run()
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

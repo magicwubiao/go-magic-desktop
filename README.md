@@ -103,9 +103,9 @@ git push origin v1.2.0
 3. 后端以 `<binary> server --port <port>` 启动，并设 `GOMAGIC_PORT` 环境变量。
 4. 后台轮询 `GET /health`，2xx 即就绪，窗口导航到 `http://127.0.0.1:<port>`。
 5. 后端定位优先级：显式路径 → mygo 资源目录（打包后 / go run 的 `resources/`）→ exe 相对目录 → PATH。平台专属后端由 mygo 按目标平台从 `resources/<os>-<arch>/` 合并。
-6. 外部链接（`http(s)`）用系统默认浏览器打开；本地链接留在窗口内。
+6. 外部链接（`http(s)`）用系统默认浏览器打开；仅本机回环地址（`localhost`/`127.0.0.1`/`::1`）留在窗口内，其他 host 即使端口相同也走系统浏览器。
 7. 窗口位置/大小/最大化状态由 mygo 的 `StateKey: "main"` 自动持久化。
-8. 后端意外退出时指数退避自动重启；退出时优雅停止整个进程树（Windows Job Object 保证无孤儿）。
+8. 后端意外退出时指数退避自动重启。停止时先发信号并等待最多 3 秒优雅退出（仅 Unix），超时后强杀进程树；Windows 无 SIGTERM，直接终止并由 Job Object（`KILL_ON_JOB_CLOSE`）保证无孤儿。所有启动/重启由单一监督循环串行管理，避免重复起后端。
 
 ## 全局快捷键
 

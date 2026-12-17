@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log"
 	"net/url"
@@ -27,7 +28,7 @@ import (
 
 const (
 	docsURL     = "https://magictech.cc/docs.html"
-	releasesURL = "https://github.com/magicwubiao/go-magic-desktop/releases"
+	releasesURL = "https://github.com/magicwubiao/magic-desktop/releases"
 )
 
 var (
@@ -140,7 +141,9 @@ func main() {
 }
 
 // isInternalURL 判断 URL 是否属于本地后端或应用自身页面。
-func isInternalURL(raw string, port int) bool {
+// 仅放行本机回环地址；不再按端口放行任意 host，否则构造
+// http://任意域名:<后端端口> 的链接会在 WebView 内被加载。
+func isInternalURL(raw string, _ int) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return false
@@ -151,11 +154,7 @@ func isInternalURL(raw string, port int) bool {
 	}
 	host := u.Hostname()
 	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
-		return true // 本地地址留在窗口内
-	}
-	// 后端当前端口（即便 host 是局域网地址也放行）
-	if port > 0 && (u.Port() == fmt.Sprintf("%d", port)) {
-		return true
+		return true // 仅本机回环地址留在窗口内
 	}
 	return false
 }
@@ -177,7 +176,7 @@ func splashURL() string {
 <div class="logo">G</div><div class="title">Go Magic</div>
 <div class="spin"></div><div class="msg">正在启动服务…</div>
 </div></body></html>`
-	return "data:text/html;base64," + base64Encode(html)
+	return "data:text/html;base64," + base64.StdEncoding.EncodeToString([]byte(html))
 }
 
 // resolveResourceDir 返回资源目录：打包后用 mygo 的 PathResources，开发期用当前目录。
@@ -340,35 +339,4 @@ func openAppDir(name mygo.PathName) {
 			log.Printf("[app] open %s: %v", dir, err)
 		}
 	}()
-}
-
-// base64Encode 用标准库做 base64 编码（避免额外依赖）。
-func base64Encode(s string) string {
-	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-	b := []byte(s)
-	var out strings.Builder
-	for i := 0; i < len(b); i += 3 {
-		var n uint32
-		rem := len(b) - i
-		n = uint32(b[i]) << 16
-		if rem > 1 {
-			n |= uint32(b[i+1]) << 8
-		}
-		if rem > 2 {
-			n |= uint32(b[i+2])
-		}
-		out.WriteByte(alphabet[(n>>18)&0x3f])
-		out.WriteByte(alphabet[(n>>12)&0x3f])
-		if rem > 1 {
-			out.WriteByte(alphabet[(n>>6)&0x3f])
-		} else {
-			out.WriteByte('=')
-		}
-		if rem > 2 {
-			out.WriteByte(alphabet[n&0x3f])
-		} else {
-			out.WriteByte('=')
-		}
-	}
-	return out.String()
 }

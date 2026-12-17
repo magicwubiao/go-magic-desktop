@@ -4,6 +4,7 @@ package main
 
 import (
 	"os/exec"
+	"os/signal"
 	"syscall"
 )
 
@@ -37,4 +38,9 @@ func killProcessTree(cmd *exec.Cmd) {
 		return
 	}
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+}
+
+// ignoreTermSignal 让进程忽略 SIGTERM（仅测试辅助进程使用）。
+func ignoreTermSignal() {
+	signal.Ignore(syscall.SIGTERM)
 }

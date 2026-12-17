@@ -9,11 +9,11 @@ import (
 	"log"
 	"math/rand"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,9 +26,13 @@ import (
 //   - 启动命令：<backend> server --port <port>，并设 GOMAGIC_PORT 环境变量
 //   - 健康检查：GET /health，2xx 视为就绪
 //   - 持续读取 stdout/stderr，避免管道写满导致后端阻塞
-//   - 优雅停止：先发信号/CloseMainWindow，超时再强杀整个进程树
+//   - 优雅停止：先发信号，超时再强杀整个进程树
 //   - Windows：CREATE_NO_WINDOW 隐藏控制台；Unix：独立进程组便于整树终止
 //   - supervised 重启：后端意外退出时按指数退避自动拉起
+//
+// 生命周期所有权：只有 RunSupervised 所在的 goroutine 调用 Start。
+// 手动重启（快捷键）通过 restartReq 通道把请求交给监督循环串行处理，
+// 从源头杜绝"外部 Stop+Start"与"监督循环自动重启"并发导致的双后端竞态。
 
 const (
 	healthTimeout      = 60 * time.Second
@@ -48,28 +52,53 @@ var (
 	errNoPort          = errors.New("no available port for backend")
 )
 
+// healthHTTPClient 复用连接做健康检查；禁用 keep-alive 避免复用到旧后端的连接。
+var healthHTTPClient = &http.Client{
+	Timeout: 2 * time.Second,
+	Transport: &http.Transport{
+		DialContext:       (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+		DisableKeepAlives: true,
+	},
+}
+
+// restartRequest / restartResult 承载外部重启请求及其结果回传。
+type restartRequest struct {
+	result chan restartResult
+}
+
+type restartResult struct {
+	port int
+	gen  uint64
+	err  error
+}
+
 // BackendManager 管理后端子进程的生命周期。
 type BackendManager struct {
-	mu          sync.Mutex
-	cmd         *exec.Cmd
-	port        int
-	generation  atomic.Uint64
-	stopping    atomic.Bool
-	stderrTail  []string
-	tailMu      sync.Mutex
-	cancelWatch context.CancelFunc
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	port       int
+	generation atomic.Uint64
+	stderrTail []string
+	tailMu     sync.Mutex
 
 	// backendPath 可在构造时指定；为空时自动查找。
 	backendPath string
 	// resourceDir 用于定位后端与设置工作目录。
 	resourceDir string
-	// onExit 在后端意外退出（非主动停止）时回调，通常是触发重启。
-	onExit func()
+
+	// restartReq 由外部（快捷键）发送重启请求，仅由监督循环消费。
+	restartReq chan restartRequest
+	// supervised 标记监督循环是否在运行；未运行时 Restart 退化为串行 Stop+Start。
+	supervised atomic.Bool
 }
 
 // NewBackendManager 创建一个后端管理器。
 func NewBackendManager(backendPath, resourceDir string) *BackendManager {
-	return &BackendManager{backendPath: backendPath, resourceDir: resourceDir}
+	return &BackendManager{
+		backendPath: backendPath,
+		resourceDir: resourceDir,
+		restartReq:  make(chan restartRequest),
+	}
 }
 
 // backendBinaryName 返回当前平台的后端可执行文件名。
@@ -187,35 +216,17 @@ func waitForPortRelease(port int, budget time.Duration) {
 	log.Printf("[backend] port %d still busy after %s; spawning anyway", port, budget)
 }
 
-// checkBackendHealth 探测 GET /health 是否返回 2xx。
+// checkBackendHealth 用标准 net/http 探测 GET /health 是否返回 2xx。
 func checkBackendHealth(port int) bool {
-	addr := net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", port))
-	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	url := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+	resp, err := healthHTTPClient.Get(url)
 	if err != nil {
 		return false
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-
-	req := fmt.Sprintf("GET /health HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"+
-		"User-Agent: go-magic-desktop/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n", port)
-	if _, err := io.WriteString(conn, req); err != nil {
-		return false
-	}
-	line, err := bufio.NewReader(conn).ReadString('\n')
-	if err != nil {
-		return false
-	}
-	// 形如 "HTTP/1.1 200 OK"
-	parts := strings.Fields(line)
-	if len(parts) < 2 {
-		return false
-	}
-	var code int
-	if _, err := fmt.Sscanf(parts[1], "%d", &code); err != nil {
-		return false
-	}
-	return code >= 200 && code < 300
+	defer resp.Body.Close()
+	// 排空有限长度的响应体，便于连接正确关闭。
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
 // waitForBackendReady 阻塞等待后端就绪，generation 用于识别等待期间后端是否被替换。
@@ -263,29 +274,25 @@ func (m *BackendManager) processExited() bool {
 		return true
 	}
 	select {
-	case <-m.exitedChanLocked():
+	case <-backendExitChan(m.cmd):
 		return true
 	default:
 		return false
 	}
 }
 
-// exitedChanLocked 返回当前 cmd 的退出通道（调用者须持 m.mu）。
-// exec.Cmd 没有公开的 done channel，这里通过 wait goroutine 维护。
-func (m *BackendManager) exitedChanLocked() <-chan struct{} {
-	if m.cmd == nil {
-		return nil
-	}
-	return backendExitChan(m.cmd)
-}
-
-// cmd -> exit channel 的全局映射，由 start 时注册、wait 循环关闭。
+// cmd -> exit channel 的全局映射。条目由 start 时注册，进程退出时仅关闭通道、
+// 不删除条目：删除会让随后对 backendExitChan 的调用新建一个永不关闭的通道，
+// 导致监督循环永久阻塞。进程数量有限，保留条目的开销可忽略。
 var (
 	exitChansMu sync.Mutex
 	exitChans   = map[*exec.Cmd]chan struct{}{}
 )
 
 func backendExitChan(cmd *exec.Cmd) chan struct{} {
+	if cmd == nil {
+		return nil
+	}
 	exitChansMu.Lock()
 	defer exitChansMu.Unlock()
 	ch, ok := exitChans[cmd]
@@ -308,7 +315,7 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 		return 0, 0, err
 	}
 
-	// 等待旧端口释放再启动替身。
+	// 新端口恰好复用旧端口时，先等旧进程完全释放再启动替身。
 	m.mu.Lock()
 	oldPort := m.port
 	m.mu.Unlock()
@@ -339,7 +346,6 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 	}
 
 	m.mu.Lock()
-	m.stopping.Store(false)
 	m.clearStderrTail()
 	m.mu.Unlock()
 
@@ -361,22 +367,12 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 	// 持续读取管道，避免管道缓冲写满阻塞后端；同时把日志落到文件并保留 tail。
 	go m.drainPipes(stdout, stderr)
 
-	// 监视进程退出：记录退出、按需触发自动重启。
+	// 监视进程退出：仅负责关闭退出通道，重启决策统一由监督循环负责。
 	exitCh := backendExitChan(cmd)
 	go func(c *exec.Cmd, g uint64, ch chan struct{}) {
 		_ = c.Wait()
 		close(ch)
-		exitChansMu.Lock()
-		delete(exitChans, c)
-		exitChansMu.Unlock()
-
-		if m.stopping.Load() || m.generation.Load() != g {
-			return
-		}
-		log.Printf("[backend] process exited unexpectedly (generation %d)", g)
-		if m.onExit != nil {
-			m.onExit()
-		}
+		log.Printf("[backend] process generation %d (pid %d) exited", g, c.Process.Pid)
 	}(cmd, gen, exitCh)
 
 	return port, gen, nil
@@ -433,62 +429,95 @@ func (m *BackendManager) Port() int {
 	return m.port
 }
 
-// Stop 优雅停止后端，超时后强杀整个进程树。
+// Stop 停止当前后端（应用退出路径调用）。幂等。
 func (m *BackendManager) Stop() {
+	m.stopCurrent()
+}
+
+// stopCurrent 停止当前进程并清空端口；不触及 restartReq，仅停止。
+func (m *BackendManager) stopCurrent() {
 	m.mu.Lock()
 	cmd := m.cmd
 	m.cmd = nil
 	m.port = 0
 	m.mu.Unlock()
+	m.stopCmd(cmd)
+}
 
+// stopCmd 优雅停止给定进程：先发信号，阻塞等待 stopGracePeriod，
+// 超时再强杀整个进程树。这里必须是阻塞等待（带 timeout），
+// 原先的 select+default 会立即走强杀分支，使宽限期形同虚设。
+func (m *BackendManager) stopCmd(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	m.stopping.Store(true)
-	log.Printf("[backend] stopping PID %d", cmd.Process.Pid)
+	pid := cmd.Process.Pid
+	log.Printf("[backend] stopping PID %d", pid)
 
-	done := make(chan struct{})
 	ch := backendExitChan(cmd)
-	go func() {
-		select {
-		case <-ch:
-		case <-time.After(stopGracePeriod):
-		}
-		close(done)
-	}()
-
 	signalGraceful(cmd)
 
 	select {
-	case <-done:
-		log.Printf("[backend] stopped gracefully")
-	default:
-		log.Printf("[backend] force killing process tree")
+	case <-ch:
+		log.Printf("[backend] PID %d stopped gracefully", pid)
+	case <-time.After(stopGracePeriod):
+		log.Printf("[backend] PID %d did not exit within %s, force killing process tree", pid, stopGracePeriod)
 		killProcessTree(cmd)
 	}
 }
 
-// Restart 停止当前后端并重新启动，返回新端口与 generation。
+// Restart 请求监督循环重启后端并返回新端口与 generation。
+// 监督循环未运行时退化为串行 Stop + 等待端口释放 + Start。
 func (m *BackendManager) Restart(ctx context.Context) (int, uint64, error) {
-	m.Stop()
-	waitForPortRelease(m.Port(), 300*time.Millisecond)
-	return m.Start(ctx)
+	if !m.supervised.Load() {
+		m.mu.Lock()
+		oldPort := m.port
+		m.mu.Unlock()
+		m.Stop()
+		waitForPortRelease(oldPort, portReleaseBudget)
+		return m.Start(ctx)
+	}
+
+	req := restartRequest{result: make(chan restartResult, 1)}
+	select {
+	case m.restartReq <- req:
+	case <-ctx.Done():
+		return 0, 0, ctx.Err()
+	}
+	select {
+	case res := <-req.result:
+		return res.port, res.gen, res.err
+	case <-ctx.Done():
+		return 0, 0, ctx.Err()
+	}
 }
 
 // RunSupervised 在 ctx 生命周期内监督后端：启动、等待就绪、意外退出时指数退避重启。
 // onReady 在每次后端就绪时被调用（参数是端口），用于把窗口指向后端。
+//
+// 所有 Start 都发生在本 goroutine；外部重启请求通过 restartReq 汇入此处串行处理。
 func (m *BackendManager) RunSupervised(ctx context.Context, onReady func(port int)) {
-	m.onExit = func() {
-		// 由监督循环负责重启，这里不直接递归调用。
-	}
+	m.supervised.Store(true)
+	defer m.supervised.Store(false)
 
 	attempt := 0
+	var pendingRestart *restartRequest
 	for {
 		if ctx.Err() != nil {
+			if pendingRestart != nil && pendingRestart.result != nil {
+				pendingRestart.result <- restartResult{err: ctx.Err()}
+				pendingRestart = nil
+			}
 			return
 		}
 
 		port, gen, err := m.Start(ctx)
+		if pendingRestart != nil {
+			if pendingRestart.result != nil {
+				pendingRestart.result <- restartResult{port: port, gen: gen, err: err}
+			}
+			pendingRestart = nil
+		}
 		if err != nil {
 			log.Printf("[backend] start failed: %v; retrying in %s", err, restartDelay(attempt))
 			if !sleepCtx(ctx, restartDelay(attempt)) {
@@ -510,22 +539,31 @@ func (m *BackendManager) RunSupervised(ctx context.Context, onReady func(port in
 			log.Printf("[backend] backend did not become ready on port %d", port)
 		}
 
-		// 等待本次后端退出后重启。
 		ch := backendExitChanFromGeneration(m, gen)
 		if ch == nil {
+			// 当前进程已被替换；正常路径下只有本循环的重启分支会造成，
+			// 而该分支直接 continue，不会走到这里。防御性等待后重试。
 			if !sleepCtx(ctx, time.Second) {
 				return
 			}
 			continue
 		}
+
 		select {
 		case <-ctx.Done():
+			m.Stop()
 			return
+		case req := <-m.restartReq:
+			// 手动重启：在同一 goroutine 内串行停止，下一轮循环顶部统一 Start，
+			// 杜绝与监督循环并发 Start 造成的双后端。
+			m.stopCurrent()
+			pendingRestart = &req
+			continue
 		case <-ch:
+			// 进程意外退出，下面走退避重启。
 		}
 
-		// 若非主动停止，指数退避后重启。
-		if m.stopping.Load() {
+		if ctx.Err() != nil {
 			return
 		}
 		d := restartDelay(attempt)
@@ -570,11 +608,4 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

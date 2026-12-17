@@ -45,7 +45,8 @@ export default {
   // 签名更新的自动更新：从 GitHub Releases 读取更新清单。
   updates: {
     publicKey: UPDATE_PUBLIC_KEY,
-    github: "magicwubiao/magic-desktop",
+    // 必须与发布仓库（git remote origin）一致：更新清单随 release 上传到这里。
+    github: "magicwubiao/go-magic-desktop",
   },
 
   windows: {
