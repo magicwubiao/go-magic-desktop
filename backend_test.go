@@ -57,7 +57,9 @@ func runHelperBackend(mode string) {
 	}
 	// 记录启动参数与关键环境变量，供测试断言 Start 的调用方式。
 	if argsFile := os.Getenv("GOMAGIC_TEST_ARGSFILE"); argsFile != "" {
-		content := strings.Join(os.Args[1:], " ") + "\n" + os.Getenv("GOMAGIC_EXIT_ON_STDIN_EOF") + "\n"
+		content := strings.Join(os.Args[1:], " ") + "\n" +
+			os.Getenv("GOMAGIC_EXIT_ON_STDIN_EOF") + "\n" +
+			os.Getenv("GO_MAGIC_DESKTOP_SHELL") + "\n"
 		if err := os.WriteFile(argsFile, []byte(content), 0o644); err != nil {
 			os.Exit(4)
 		}
@@ -299,6 +301,10 @@ func TestBackendDataDir(t *testing.T) {
 }
 
 func TestResolveBindHost(t *testing.T) {
+	// 默认必须监听所有网卡：只绑回环会让「手机扫码访问」拿不到局域网地址。
+	if defaultBindHost != "0.0.0.0" {
+		t.Fatalf("defaultBindHost = %q, want 0.0.0.0 (LAN scan access depends on it)", defaultBindHost)
+	}
 	t.Setenv("GO_MAGIC_BIND_HOST", "")
 	t.Setenv("GOMAGIC_BIND_HOST", "")
 	if got := resolveBindHost(); got != defaultBindHost {
@@ -355,7 +361,7 @@ func TestStartArgsAndEnv(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) < 2 {
+	if len(lines) < 3 {
 		t.Fatalf("unexpected args file content: %q", string(data))
 	}
 	wantArgs := fmt.Sprintf("server --port %d --host %s", port, defaultBindHost)
@@ -364,6 +370,9 @@ func TestStartArgsAndEnv(t *testing.T) {
 	}
 	if lines[1] != "1" {
 		t.Errorf("GOMAGIC_EXIT_ON_STDIN_EOF = %q, want 1", lines[1])
+	}
+	if lines[2] != "1" {
+		t.Errorf("GO_MAGIC_DESKTOP_SHELL = %q, want 1", lines[2])
 	}
 }
 

@@ -50,12 +50,16 @@ const (
 	maxRestartTries    = 5
 	maxBackendLine     = 64 * 1024
 
-	// defaultBindHost 默认只监听回环地址，避免桌面应用的登录页/首次初始化接口
-	// 默认暴露给局域网。需要手机扫码等局域网接入时显式设置
-	// GO_MAGIC_BIND_HOST=0.0.0.0（兼容旧名 GOMAGIC_BIND_HOST）。
-	defaultBindHost = "127.0.0.1"
+	// defaultBindHost 默认监听所有 IPv4 网卡：桌面端「手机扫码访问」依赖后端
+	// 返回局域网地址（只绑回环时后端会返回空，面板显示“未找到可访问地址”）。
+	// 首次初始化接口的风险由 GO_MAGIC_DESKTOP_SHELL 标记兜底：桌面托管时后端
+	// 只允许回环地址调用 /api/auth/setup；只想本机访问可设
+	// GO_MAGIC_BIND_HOST=127.0.0.1（兼容旧名 GOMAGIC_BIND_HOST）。
+	defaultBindHost = "0.0.0.0"
 	// exitOnStdinEOFEnv 告诉后端：stdin 读到 EOF 时优雅退出（由外壳关闭管道触发）。
 	exitOnStdinEOFEnv = "GOMAGIC_EXIT_ON_STDIN_EOF"
+	// desktopShellEnv 告诉后端：由桌面外壳托管（用于收紧首次初始化接口）。
+	desktopShellEnv = "GO_MAGIC_DESKTOP_SHELL"
 )
 
 // healthTimeout 是单次启动等待就绪的上限；声明为 var 便于测试缩短。
@@ -144,7 +148,7 @@ func envFirst(keys ...string) string {
 }
 
 // resolveBindHost 返回后端监听地址：GO_MAGIC_BIND_HOST（兼容 GOMAGIC_BIND_HOST）
-// 覆盖，默认只监听回环地址。
+// 覆盖，默认监听所有网卡以支持局域网扫码接入。
 // 仅接受回环/通配地址：窗口导航与健康检查固定使用 127.0.0.1，指定某个具体
 // 局域网 IP 会让后端只监听该 IP 而导致健康检查永远失败，因此拒绝并回退默认值。
 func resolveBindHost() string {
@@ -455,7 +459,7 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 	}
 
 	cmd := exec.Command(path, "server", "--port", fmt.Sprintf("%d", port), "--host", m.bindHost)
-	cmd.Env = append(os.Environ(), exitOnStdinEOFEnv+"=1")
+	cmd.Env = append(os.Environ(), exitOnStdinEOFEnv+"=1", desktopShellEnv+"=1")
 	m.mu.Lock()
 	workDir := m.workDir
 	m.mu.Unlock()
