@@ -157,8 +157,11 @@ func TestPortAvailability(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 
-	if !isPortAvailable(port) {
-		t.Errorf("port %d (just closed) should be available", port)
+	if !isPortAvailable("127.0.0.1", port) {
+		t.Errorf("port %d (just closed) should be available on loopback", port)
+	}
+	if !isPortAvailable("0.0.0.0", port) {
+		t.Errorf("port %d (just closed) should be available on wildcard", port)
 	}
 
 	// 占用后应变为不可用
@@ -167,8 +170,11 @@ func TestPortAvailability(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln2.Close()
-	if isPortAvailable(port) {
-		t.Errorf("port %d (held) should NOT be available", port)
+	if isPortAvailable("127.0.0.1", port) {
+		t.Errorf("port %d (held) should NOT be available on loopback", port)
+	}
+	if isPortAvailable("0.0.0.0", port) {
+		t.Errorf("port %d (held) should NOT be available on wildcard", port)
 	}
 }
 
@@ -293,13 +299,25 @@ func TestBackendDataDir(t *testing.T) {
 }
 
 func TestResolveBindHost(t *testing.T) {
+	t.Setenv("GO_MAGIC_BIND_HOST", "")
 	t.Setenv("GOMAGIC_BIND_HOST", "")
 	if got := resolveBindHost(); got != defaultBindHost {
 		t.Errorf("default bind host = %q, want %q", got, defaultBindHost)
 	}
+	// 兼容旧环境变量名。
 	t.Setenv("GOMAGIC_BIND_HOST", "0.0.0.0")
 	if got := resolveBindHost(); got != "0.0.0.0" {
-		t.Errorf("override bind host = %q, want 0.0.0.0", got)
+		t.Errorf("legacy override bind host = %q, want 0.0.0.0", got)
+	}
+	// 新变量名优先。
+	t.Setenv("GO_MAGIC_BIND_HOST", "127.0.0.1")
+	if got := resolveBindHost(); got != "127.0.0.1" {
+		t.Errorf("new override bind host = %q, want 127.0.0.1", got)
+	}
+	// 具体局域网 IP 不被支持（窗口/健康检查固定走回环），应回退默认值。
+	t.Setenv("GO_MAGIC_BIND_HOST", "192.168.1.5")
+	if got := resolveBindHost(); got != defaultBindHost {
+		t.Errorf("unsupported bind host = %q, want fallback %q", got, defaultBindHost)
 	}
 }
 
@@ -312,6 +330,7 @@ func TestStartArgsAndEnv(t *testing.T) {
 	argsFile := filepath.Join(t.TempDir(), "args.txt")
 	t.Setenv("GOMAGIC_TEST_HELPER", "1")
 	t.Setenv("GOMAGIC_TEST_ARGSFILE", argsFile)
+	t.Setenv("GO_MAGIC_BIND_HOST", "")
 	t.Setenv("GOMAGIC_BIND_HOST", "")
 
 	mgr := NewBackendManager(testBin, "")
@@ -563,6 +582,15 @@ func TestRestartWaitsForReady(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("supervisor did not stop")
+	}
+}
+
+// TestRestartWithoutSupervisor 验证监督循环未运行时 Restart 直接报错，
+// 不再走未受监督的 Stop+Start 路径（避免与监督循环并发启动双后端）。
+func TestRestartWithoutSupervisor(t *testing.T) {
+	mgr := NewBackendManager("", "")
+	if _, _, err := mgr.Restart(context.Background()); !errors.Is(err, errSupervisorNotRunning) {
+		t.Fatalf("Restart without supervisor error = %v, want errSupervisorNotRunning", err)
 	}
 }
 

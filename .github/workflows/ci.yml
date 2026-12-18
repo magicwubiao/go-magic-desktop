@@ -33,3 +33,7 @@ jobs:
 
       - name: go test
         run: go test ./...
+
+      - name: go test -race (Linux)
+        if: runner.os == 'Linux'
+        run: go test -race ./...

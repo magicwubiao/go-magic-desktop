@@ -33,25 +33,26 @@ export GOTOOLCHAIN="${GOTOOLCHAIN:-auto}"
 GO_MAGIC_DIR="${GO_MAGIC_DIR:-$ROOT/../go-magic}"
 MYGO_VERSION_PKG="github.com/egoist/mygo/cmd/mygo@v0.11.1"
 
-# 版本：优先显式 VERSION，其次最近的 v* tag，否则交给 mygo.config.ts 的默认值。
+# 版本：优先显式 VERSION，其次最近的 v* tag，否则用占位版本（与 mygo.config.ts 一致）。
+DEFAULT_VERSION="0.1.0"
 _version_from_git="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null | sed 's/^v//' || true)"
-VERSION="${VERSION:-${_version_from_git:-}}"
+VERSION="${VERSION:-${_version_from_git:-$DEFAULT_VERSION}}"
 GIT_COMMIT="$(git rev-parse --short=8 HEAD 2>/dev/null || echo unknown)"
 BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # 后端源码提交：写入关于信息，便于核对发布产物对应哪个 go-magic 版本。
 BACKEND_COMMIT="$(git -C "$GO_MAGIC_DIR" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)"
 # 让 main.go 里的 about 信息与发布版本一致。
-export MYGO_LDFLAGS="${MYGO_LDFLAGS:-}-X main.appVersion=${VERSION:-dev} -X main.gitCommit=${GIT_COMMIT:-unknown} -X main.buildTime=${BUILD_TIME} -X main.backendCommit=${BACKEND_COMMIT:-unknown}"
+LDFLAGS="-X main.appVersion=${VERSION} -X main.gitCommit=${GIT_COMMIT:-unknown} -X main.buildTime=${BUILD_TIME} -X main.backendCommit=${BACKEND_COMMIT:-unknown}"
+export MYGO_LDFLAGS="${MYGO_LDFLAGS:+${MYGO_LDFLAGS} }${LDFLAGS}"
 
-info "==> 版本 ${VERSION:-<config 默认>} (${GIT_COMMIT:-unknown}) 后端 ${BACKEND_COMMIT:-unknown}"
+info "==> 版本 ${VERSION} (${GIT_COMMIT:-unknown}) 后端 ${BACKEND_COMMIT:-unknown}"
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) EXT=".exe" ;;
   *) EXT="" ;;
 esac
 
-JSON_VERSION_ARGS=()
-[ -n "$VERSION" ] && JSON_VERSION_ARGS=(-version "$VERSION")
+JSON_VERSION_ARGS=(-version "$VERSION")
 
 cmd="${1:-dev}"
 
@@ -72,7 +73,7 @@ if [ "$cmd" = "dev" ]; then
   fi
 
   info "==> [dev] 构建桌面壳 -> go-magic-desktop${EXT}"
-  go build -ldflags "-X main.appVersion=${VERSION:-dev} -X main.gitCommit=${GIT_COMMIT:-unknown} -X main.buildTime=${BUILD_TIME} -X main.backendCommit=${BACKEND_COMMIT:-unknown}" -o "go-magic-desktop${EXT}" .
+  go build -ldflags "$LDFLAGS" -o "go-magic-desktop${EXT}" .
   ok "==> 完成：go-magic-desktop${EXT}"
   exit 0
 fi

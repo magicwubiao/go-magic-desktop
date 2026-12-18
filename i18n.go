@@ -109,6 +109,10 @@ var messages = map[string][2]string{
 		"An error occurred while downloading or installing the update:\n\n",
 		"下载或安装更新时出错：\n\n",
 	},
+	"update.downloadingTitle": {
+		"Go Magic — Downloading update %d%%",
+		"Go Magic — 正在下载更新 %d%%",
+	},
 	"update.readyTitle": {"Update ready", "更新已就绪"},
 	"update.readyBody": {
 		"The new version has been installed. Click OK to restart the application.",

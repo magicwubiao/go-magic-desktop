@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 )
@@ -14,22 +15,27 @@ import (
 //
 // 文件位置：mygo.App.Path(mygo.PathLogs)/go-magic-desktop.log
 // （macOS: ~/Library/Logs/Go Magic；Linux: ~/.config/Go Magic/logs；
-// Windows: %AppData%\Go Magic\logs），可用 GOMAGIC_LOG_DIR 覆盖。
+// Windows: %AppData%\Go Magic\logs），可用 GO_MAGIC_LOG_DIR 覆盖
+// （兼容旧名 GOMAGIC_LOG_DIR）。
 // 单文件超过 logMaxBytes 后轮转为 .old，避免长期运行无限增长。
 
 const (
 	logFileName = "go-magic-desktop.log"
 	logMaxBytes = 5 << 20 // 5 MiB
+	// rotateRetryInterval 轮转失败后（如 Windows 上日志文件被其他进程占用）
+	// 的退避时间，避免每次写入都重试失败的 rename。
+	rotateRetryInterval = time.Minute
 )
 
 // rotatingFile 是带大小轮转的追加文件写入器。
 type rotatingFile struct {
-	mu       sync.Mutex
-	path     string
-	maxBytes int64
-	file     *os.File
-	size     int64
-	closed   bool
+	mu         sync.Mutex
+	path       string
+	maxBytes   int64
+	file       *os.File
+	size       int64
+	closed     bool
+	nextRotate time.Time
 }
 
 func newRotatingFile(path string, maxBytes int64) (*rotatingFile, error) {
@@ -45,15 +51,18 @@ func newRotatingFile(path string, maxBytes int64) (*rotatingFile, error) {
 // openLocked 打开日志文件；若文件已达上限先轮转到 .old。调用方需持有锁。
 func (w *rotatingFile) openLocked() error {
 	if info, err := os.Stat(w.path); err == nil && info.Size() >= w.maxBytes {
-		w.rotateLocked()
+		if err := w.rotateLocked(); err != nil {
+			w.nextRotate = time.Now().Add(rotateRetryInterval)
+		}
 		if w.file != nil {
 			return nil
 		}
 	}
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
+	_ = os.Chmod(w.path, 0o600)
 	info, _ := f.Stat()
 	w.file = f
 	w.size = 0
@@ -64,19 +73,37 @@ func (w *rotatingFile) openLocked() error {
 }
 
 // rotateLocked 关闭当前文件、重命名为 .old 并重新打开新文件。调用方需持有锁。
-func (w *rotatingFile) rotateLocked() {
+// 轮转失败（例如 Windows 上文件被其他进程打开）时重新打开原文件继续追加，
+// 保留真实大小并返回错误，由调用方决定退避重试。
+func (w *rotatingFile) rotateLocked() error {
 	if w.file != nil {
 		_ = w.file.Close()
 		w.file = nil
 	}
 	_ = os.Remove(w.path + ".old")
-	_ = os.Rename(w.path, w.path+".old")
-	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return
+	renameErr := os.Rename(w.path, w.path+".old")
+	if renameErr != nil && !os.IsNotExist(renameErr) {
+		// 旧文件未能移走：重新打开原文件继续追加。
+		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		w.file = f
+		if info, err := f.Stat(); err == nil {
+			w.size = info.Size()
+		} else {
+			w.size = 0
+		}
+		return renameErr
 	}
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	_ = os.Chmod(w.path, 0o600)
 	w.file = f
 	w.size = 0
+	return nil
 }
 
 func (w *rotatingFile) Write(p []byte) (int, error) {
@@ -90,8 +117,10 @@ func (w *rotatingFile) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
-		w.rotateLocked()
+	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes && time.Now().After(w.nextRotate) {
+		if err := w.rotateLocked(); err != nil {
+			w.nextRotate = time.Now().Add(rotateRetryInterval)
+		}
 		if w.file == nil {
 			return 0, os.ErrClosed
 		}
@@ -150,7 +179,7 @@ func closeLogging() {
 
 // logDir 返回日志目录：环境变量覆盖 > mygo.PathLogs > 临时目录兜底。
 func logDir() string {
-	if d := os.Getenv("GOMAGIC_LOG_DIR"); d != "" {
+	if d := envFirst("GO_MAGIC_LOG_DIR", "GOMAGIC_LOG_DIR"); d != "" {
 		return d
 	}
 	if d, err := mygo.App.Path(mygo.PathLogs); err == nil && d != "" {

@@ -4,6 +4,8 @@ import (
 	"context"
 	_ "embed"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -77,13 +79,15 @@ func main() {
 
 	resourceDir := resolveResourceDir()
 	backendMgr := NewBackendManager("", resourceDir)
-	backendMgr.SetFailureNotifier(func(err error) {
-		showMessage(tr("app.backendStartFailed"), formatBackendFailure(backendMgr, err))
-	})
 	// 后端工作目录统一设为可写的应用数据目录：不放进只读安装目录/签名 bundle，
-	// 也不随启动方式（资源管理器、运行对话框）漂移。
+	// 也不随启动方式（资源管理器、运行对话框）漂移。先确保目录存在，
+	// 否则 cmd.Dir 指向不存在的路径会让后端启动直接失败。
 	if dir, err := mygo.App.Path(mygo.PathUserData); err == nil && dir != "" {
-		backendMgr.SetWorkDir(dir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Printf("[app] cannot create user data dir %s: %v", dir, err)
+		} else {
+			backendMgr.SetWorkDir(dir)
+		}
 	}
 
 	// 全局可访问的 UI 句柄（mygo 的窗口方法可从任意 goroutine 调用）。
@@ -101,6 +105,11 @@ func main() {
 		defer mu.Unlock()
 		return mainWindow
 	}
+
+	backendMgr.SetFailureNotifier(func(err error) {
+		showSplashError(getWindow(), err.Error())
+		showMessage(tr("app.backendStartFailed"), formatBackendFailure(backendMgr, err))
+	})
 
 	// 再次双击桌面图标（或命令行再启动）时，把已有主窗口带到前台，而不是新起实例。
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
@@ -136,27 +145,26 @@ func main() {
 	// quitting 标记真正的退出流程已开始：此时窗口关闭不能再被拦截为“隐藏到托盘”。
 	var quitting atomic.Bool
 
-	// 退出时优雅停止后端，并等待监督循环完成清理（避免取消与 Start 竞态留下孤儿进程）。
+	// 退出时优雅停止后端，并等待监督循环完成清理。
+	// 正常退出只取消 ctx 并等待监督循环自己停止子进程（保持“只有监督循环
+	// 启停子进程”的所有权约束）；超时后才直接 Stop 兜底。
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		quitting.Store(true)
 		log.Printf("[app] quitting, stopping backend")
 		cancel()
-		backendMgr.Stop()
 		if backendMgr.Supervised() {
 			select {
 			case <-backendMgr.Done():
-			case <-time.After(stopGracePeriod + 2*time.Second):
-				log.Printf("[app] backend supervisor did not stop in time; stopping again")
-				backendMgr.Stop()
+			case <-time.After(stopGracePeriod + 3*time.Second):
+				log.Printf("[app] backend supervisor did not stop in time; stopping directly")
 			}
 		}
+		// 监督循环已退出时是幂等空操作；超时未退出时直接停止当前子进程。
+		backendMgr.Stop()
 	})
 
 	mygo.App.WhenReady(func() {
 		log.Printf("[app] ui language=%s", uiLanguage())
-
-		// 注册全局快捷键（best-effort）；失败项在“关于”里展示，避免静默失效。
-		setShortcutFailures(registerShortcuts(backendMgr, ctx, getWindow))
 
 		// 托盘：关闭窗口时隐藏而不是退出，后端与进行中的任务继续运行。
 		// 托盘创建失败则退化为关闭即退出，避免窗口藏起来无法恢复。
@@ -237,8 +245,13 @@ func main() {
 			return nil
 		})
 
-		// 后台监督启动后端；就绪后通过回调导航窗口。
-		go backendMgr.RunSupervised(ctx, onReady)
+		// 先启动监督循环（同步置位 supervised），再注册快捷键：避免启动瞬间
+		// 按 Ctrl+Alt+B 时 Restart 看到 supervised=false 而绕过监督循环。
+		// 监督启动后端；就绪后通过回调导航窗口。
+		backendMgr.StartSupervised(ctx, onReady)
+
+		// 注册全局快捷键（best-effort）；失败项在“关于”里展示，避免静默失效。
+		setShortcutFailures(registerShortcuts(backendMgr, ctx, getWindow))
 	})
 
 	if err := mygo.App.Run(); err != nil {
@@ -321,17 +334,38 @@ func splashURL() string {
 <title>Go Magic</title>
 <style>
  html,body{height:100%;margin:0;background:#f7f8fa;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#1f2329}
- .wrap{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px}
+ .wrap{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:0 24px;box-sizing:border-box}
  .logo{width:64px;height:64px;border-radius:16px;background:linear-gradient(135deg,#4f8cff,#7a5cff);display:flex;align-items:center;justify-content:center;color:#fff;font-size:30px;font-weight:700}
  .title{font-size:20px;font-weight:600}
  .msg{color:#8a9099;font-size:14px}
  .spin{width:22px;height:22px;border:3px solid #d8dce3;border-top-color:#4f8cff;border-radius:50%;animation:s 1s linear infinite}
+ .err{display:none;max-width:560px;color:#c0392b;font-size:13px;line-height:1.6;white-space:pre-wrap;text-align:center}
  @keyframes s{to{transform:rotate(360deg)}}
 </style></head><body><div class="wrap">
 <div class="logo">G</div><div class="title">Go Magic</div>
-<div class="spin"></div><div class="msg">` + tr("app.splashStarting") + `</div>
-</div></body></html>`
+<div class="spin" id="spin"></div><div class="msg" id="msg">` + tr("app.splashStarting") + `</div>
+<div class="err" id="err"></div>
+</div><script>
+window.__gmFail=function(m){var sp=document.getElementById('spin'),msg=document.getElementById('msg'),err=document.getElementById('err');if(sp)sp.style.display='none';if(msg)msg.style.display='none';if(err){err.textContent=m;err.style.display='block'}}
+</script></body></html>`
 	return "data:text/html;base64," + base64.StdEncoding.EncodeToString([]byte(html))
+}
+
+// showSplashError 把启动失败原因显示在内嵌启动页上，避免用户只看到一个
+// 永远旋转的加载动画。
+func showSplashError(w *mygo.Window, msg string) {
+	if w == nil || w.IsDestroyed() {
+		return
+	}
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	go func() {
+		if _, err := w.Page().Eval("window.__gmFail && window.__gmFail(" + string(payload) + ")"); err != nil {
+			log.Printf("[ui] show splash error: %v", err)
+		}
+	}()
 }
 
 // activateMainWindow 把已有主窗口恢复到前台。
@@ -433,6 +467,10 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 			go func() {
 				port, gen, err := backendMgr.Restart(ctx)
 				if err != nil {
+					// 退出流程中 ctx 被取消属于正常现象，不要弹出“重启失败”。
+					if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+						return
+					}
 					log.Printf("[shortcut] backend restart failed: %v", err)
 					showMessage(tr("app.restartFailed"), err.Error())
 					return
@@ -453,7 +491,7 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 			go openExternal(docsURL)
 		}},
 		{"Ctrl+Alt+U", tr("shortcut.checkUpdate"), func() {
-			checkForUpdates(ctx)
+			checkForUpdates(ctx, getWindow)
 		}},
 		{"Ctrl+Alt+Q", tr("shortcut.quit"), func() {
 			// 必须走 Quit 触发 OnBeforeQuit；Exit 不触发退出事件，会跳过后端清理。
@@ -475,9 +513,12 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 // updateCheckInProgress 防止重复触发检查更新。
 var updateCheckInProgress atomic.Bool
 
+// dialogMu 让信息对话框串行显示，避免多次失败通知叠加弹窗。
+var dialogMu sync.Mutex
+
 // checkForUpdates 检查并安装签名更新（应用内自更新）。
 // 开发构建未启用更新或检查出错时，降级为打开 releases 页面。
-func checkForUpdates(ctx context.Context) {
+func checkForUpdates(ctx context.Context, getWindow func() *mygo.Window) {
 	if !updateCheckInProgress.CompareAndSwap(false, true) {
 		log.Printf("[update] update check already in progress")
 		return
@@ -521,12 +562,31 @@ func checkForUpdates(ctx context.Context) {
 			return
 		}
 
+		// 下载/安装最长可达数分钟，在窗口标题上显示进度，避免用户以为卡死。
+		w := getWindow()
+		setTitle := func(s string) {
+			if w != nil && !w.IsDestroyed() {
+				w.SetTitle(s)
+			}
+		}
+		lastPct := -1
+		setTitle(trf("update.downloadingTitle", 0))
+		defer setTitle("Go Magic")
+
 		installCtx, installCancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer installCancel()
 		if err := update.Install(installCtx, func(downloaded, total int64) {
-			if total > 0 {
-				log.Printf("[update] downloading %d/%d (%.0f%%)", downloaded, total,
-					float64(downloaded)/float64(total)*100)
+			if total <= 0 {
+				return
+			}
+			pct := int(float64(downloaded) / float64(total) * 100)
+			if pct == lastPct {
+				return
+			}
+			lastPct = pct
+			log.Printf("[update] downloading %d/%d (%d%%)", downloaded, total, pct)
+			if pct%5 == 0 || pct == 100 {
+				setTitle(trf("update.downloadingTitle", pct))
 			}
 		}); err != nil {
 			log.Printf("[update] install failed: %v", err)
@@ -547,6 +607,8 @@ func checkForUpdates(ctx context.Context) {
 // showMessage 显示一个信息对话框（可从任意 goroutine 调用）。
 func showMessage(title, message string) {
 	go func() {
+		dialogMu.Lock()
+		defer dialogMu.Unlock()
 		_, _ = mygo.Dialog.Message(mygo.MessageOptions{
 			Type:    mygo.MessageInfo,
 			Title:   title,

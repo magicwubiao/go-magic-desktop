@@ -17,17 +17,22 @@
 ├── backend.go          # 后端子进程管理（端口探测/健康检查/重启/停止）
 ├── proc_windows.go     # Windows 进程控制（隐藏窗口/Job Object/进程树终止）
 ├── proc_unix.go        # Unix 进程组信号
-├── logging.go          # 日志（stderr + 文件）
+├── windowicon_windows.go # Windows 窗口小图标修正（mygo v0.11.1 兼容）
+├── windowicon_other.go
+├── logging.go          # 日志（stderr + 文件，大小轮转）
+├── i18n.go             # 桌面壳界面文案（中/英）
 ├── mygo.config.ts      # 应用元数据 + 签名/更新/打包配置（动态，支持环境变量）
 ├── build.sh            # 构建与发布脚本
 ├── scripts/
 │   └── build-backends.sh  # 后端多平台交叉编译
 ├── .github/workflows/
-│   ├── ci.yml          # push/PR 运行 go vet + go test（Linux/macOS/Windows）
+│   ├── ci.yml          # push/PR 运行 go vet + go test（Linux 额外跑 -race）
 │   └── release.yml     # 打 tag 自动构建/签名/发布
+├── LICENSE             # MIT
 ├── secrets/            # [不入库] 更新签名私钥
 ├── resources/
 │   ├── icon.png
+│   ├── tray.png
 │   ├── windows-amd64/go-magic.exe   # 平台专属后端（构建生成）
 │   ├── windows-arm64/go-magic.exe
 │   ├── darwin-amd64/go-magic
@@ -100,11 +105,11 @@ git push origin v1.2.0
 ## 工作方式
 
 1. 启动即显示内嵌 splash 窗口，后端在后台启动。
-2. 端口选择：优先 `5000 → 5001 → 5002`，否则随机高位端口（`49152+`）。
-3. 后端以 `<binary> server --port <port> --host <host>` 启动：`--host` 默认 `0.0.0.0`（监听所有网卡，手机扫码等局域网接入可用）；只需要本机访问时设 `GOMAGIC_BIND_HOST=127.0.0.1`（此时局域网接入接口不返回扫码地址）。工作目录统一为 mygo 用户数据目录（可写，不放进安装目录/签名 bundle）。不再设置已废弃的 `GOMAGIC_PORT`。
+2. 端口选择：不再使用 5000/5001/5002 等固定端口，直接从高位临时端口区间（`49152+`）随机挑选，避免与其他服务冲突或被本机其他进程轻易猜到。
+3. 后端以 `<binary> server --port <port> --host <host>` 启动：`--host` 默认 `127.0.0.1`（仅本机访问）；需要手机扫码等局域网接入时设置 `GO_MAGIC_BIND_HOST=0.0.0.0`（兼容旧名 `GOMAGIC_BIND_HOST`；仅接受 `127.0.0.1`/`localhost`/`0.0.0.0`，其他值会回退默认值并记日志）。工作目录统一为 mygo 用户数据目录（可写，不放进安装目录/签名 bundle）。不再设置已废弃的 `GOMAGIC_PORT`。
 4. 后台轮询 `GET /api/health`，2xx 且 JSON `status=="healthy"` 即就绪，窗口导航到 `http://127.0.0.1:<port>`（后端重启后保留当前 path/query/hash）。
    单次启动等待超过 60 秒仍不就绪会主动停止该进程并退避重试；连续失败 5 次后弹窗提示原因、最近 stderr 与日志路径（仍会继续后台重试）。
-5. 后端定位优先级：显式路径 → mygo 资源目录（打包后 / go run 的 `resources/`）→ exe 相对目录。**不再回退 PATH**：内置后端缺失时明确报错，避免跑起机器上任意版本的 go-magic。平台专属后端由 mygo 按目标平台从 `resources/<os>-<arch>/` 合并。
+5. 后端定位优先级：显式路径 → mygo 资源目录（打包后 / go run 的 `resources/`）→ exe 相对目录。**不再回退 PATH，也不检查安装目录的上级目录**：内置后端缺失时明确报错，避免跑起机器上任意版本的 go-magic，或被放置在用户可写上级目录中的二进制。平台专属后端由 mygo 按目标平台从 `resources/<os>-<arch>/` 合并。
 6. 外部链接仅白名单协议（`http`/`https`/`mailto`）用系统默认浏览器打开；其余导航一律拦截。仅“本机回环地址 + 当前后端端口”（及 `data:`/`mygo:` 自身页面）留在窗口内，其他 host 或本地端口都视为外部。
 7. 窗口位置/大小/最大化状态由 mygo 的 `StateKey: "main"` 自动持久化。关闭窗口默认隐藏到托盘（后端与进行中的任务继续运行），托盘菜单可“显示主窗口/退出 Go Magic”；左键单击托盘图标也会恢复/置前主窗口。托盘图标使用独立的 32×32 透明底模板图 `resources/tray.png`（随任务栏明暗自动反色），不再直接用 512px 应用图标缩放。托盘创建失败时退化为关闭即退出。`Ctrl+Alt+Q`、托盘“退出”、系统退出走正常退出流程。
 8. 单实例：再次双击图标不会新起外壳和后端（避免多个后端争用同一 `~/.magic` 数据目录、快捷键与日志），而是把已运行实例的主窗口恢复/置前（最小化/隐藏则还原）。启动时全局快捷键注册失败会记入日志，并在“关于”对话框中列出。
@@ -135,8 +140,8 @@ git push origin v1.2.0
 - Linux：`~/.config/Go Magic/logs/go-magic-desktop.log`
 - Windows：`%AppData%\Go Magic\logs\go-magic-desktop.log`
 
-可用 `GOMAGIC_LOG_DIR` 覆盖目录；`Ctrl+Alt+L` 打开实际日志目录。
+可用 `GO_MAGIC_LOG_DIR`（兼容旧名 `GOMAGIC_LOG_DIR`）覆盖目录；`Ctrl+Alt+L` 打开实际日志目录。日志文件权限为 `0600`（仅当前用户可读）。
 
 ## 测试
 
-`go test ./...` / `go vet ./...` 由 `.github/workflows/ci.yml` 在每次 push 与 PR 上跨 Linux/macOS/Windows 运行；发布 workflow 仍只在 tag 时触发。
+`go test ./...` / `go vet ./...` 由 `.github/workflows/ci.yml` 在每次 push 与 PR 上跨 Linux/macOS/Windows 运行（Linux 额外运行 `go test -race ./...`）；发布 workflow 仍只在 tag 时触发。

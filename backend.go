@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,17 +40,20 @@ import (
 
 const (
 	healthPollInterval = 300 * time.Millisecond
-	probeTimeout       = 400 * time.Millisecond
+	probeTimeout       = 150 * time.Millisecond
 	portReleaseBudget  = 1500 * time.Millisecond
 	ephemeralMin       = 49152
-	ephemeralTries     = 64
+	ephemeralTries     = 16
 	stopGracePeriod    = 3 * time.Second
+	pipeDrainGrace     = 500 * time.Millisecond
+	readyConfirmDelay  = 100 * time.Millisecond
 	maxRestartTries    = 5
 	maxBackendLine     = 64 * 1024
 
-	// defaultBindHost 监听所有 IPv4 网卡，手机扫码等局域网接入才拿得到扫码地址；
-	// 只允许本机访问时可用 GOMAGIC_BIND_HOST=127.0.0.1 覆盖。
-	defaultBindHost = "0.0.0.0"
+	// defaultBindHost 默认只监听回环地址，避免桌面应用的登录页/首次初始化接口
+	// 默认暴露给局域网。需要手机扫码等局域网接入时显式设置
+	// GO_MAGIC_BIND_HOST=0.0.0.0（兼容旧名 GOMAGIC_BIND_HOST）。
+	defaultBindHost = "127.0.0.1"
 	// exitOnStdinEOFEnv 告诉后端：stdin 读到 EOF 时优雅退出（由外壳关闭管道触发）。
 	exitOnStdinEOFEnv = "GOMAGIC_EXIT_ON_STDIN_EOF"
 )
@@ -57,11 +61,10 @@ const (
 // healthTimeout 是单次启动等待就绪的上限；声明为 var 便于测试缩短。
 var healthTimeout = 60 * time.Second
 
-var preferredPorts = []int{5000, 5001, 5002}
-
 var (
-	errBackendNotFound = errors.New("go-magic backend binary not found")
-	errNoPort          = errors.New("no available port for backend")
+	errBackendNotFound      = errors.New("go-magic backend binary not found")
+	errNoPort               = errors.New("no available port for backend")
+	errSupervisorNotRunning = errors.New("backend supervisor is not running")
 )
 
 // healthHTTPClient 复用连接做健康检查；禁用 keep-alive 避免复用到旧后端的连接。
@@ -129,11 +132,31 @@ func NewBackendManager(backendPath, resourceDir string) *BackendManager {
 	}
 }
 
-// resolveBindHost 返回后端监听地址：GOMAGIC_BIND_HOST 覆盖，否则监听所有网卡。
+// envFirst 返回第一个非空环境变量的值。新变量统一使用 GO_MAGIC_ 前缀，
+// 旧 GOMAGIC_ 名称作为兼容别名保留。
+func envFirst(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// resolveBindHost 返回后端监听地址：GO_MAGIC_BIND_HOST（兼容 GOMAGIC_BIND_HOST）
+// 覆盖，默认只监听回环地址。
+// 仅接受回环/通配地址：窗口导航与健康检查固定使用 127.0.0.1，指定某个具体
+// 局域网 IP 会让后端只监听该 IP 而导致健康检查永远失败，因此拒绝并回退默认值。
 func resolveBindHost() string {
-	if h := strings.TrimSpace(os.Getenv("GOMAGIC_BIND_HOST")); h != "" {
+	h := envFirst("GO_MAGIC_BIND_HOST", "GOMAGIC_BIND_HOST")
+	if h == "" {
+		return defaultBindHost
+	}
+	switch h {
+	case "127.0.0.1", "localhost", "0.0.0.0":
 		return h
 	}
+	log.Printf("[backend] ignoring unsupported bind host %q; using %s", h, defaultBindHost)
 	return defaultBindHost
 }
 
@@ -175,9 +198,10 @@ func backendBinaryName() string {
 }
 
 // findBackendPath 按优先级查找后端可执行文件：
-// 显式路径 -> mygo 资源目录（打包后）-> 可执行文件同目录 -> 同目录/resources
-// -> 上级目录。不再回退 PATH：打包后缺失内置后端时应明确报错，
-// 而不是悄悄跑起机器上任意版本的 go-magic。
+// 显式路径 -> mygo 资源目录（打包后）-> 可执行文件同目录 -> 同目录/resources。
+// 不再回退 PATH，也不检查可执行文件的上级目录：打包安装目录的上级目录
+// （如 %LOCALAPPDATA%\Programs）通常用户可写，缺失内置后端时不应执行
+// 那里被放置的二进制。
 //
 // resourceDir 来自 mygo.App.Path(mygo.PathResources)：
 //   - 打包后 macOS 为 <App>.app/Contents/Resources，Windows/Linux 为安装目录；
@@ -202,31 +226,41 @@ func findBackendPath(explicit, resourceDir string) (string, error) {
 		candidates = append(candidates,
 			filepath.Join(dir, name),
 			filepath.Join(dir, "resources", name),
-			filepath.Join(dir, "..", name),
-			filepath.Join(dir, "..", "resources", name),
 		)
 	}
 
+	var notExecutable string
 	for _, c := range candidates {
-		if info, err := os.Stat(c); err == nil && !info.IsDir() {
-			abs, _ := filepath.Abs(c)
-			return abs, nil
+		info, err := os.Stat(c)
+		if err != nil || info.IsDir() {
+			continue
 		}
+		if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+			notExecutable = c
+			continue
+		}
+		abs, _ := filepath.Abs(c)
+		return abs, nil
+	}
+	if notExecutable != "" {
+		return "", fmt.Errorf("%w: %s is not executable", errBackendNotFound, notExecutable)
 	}
 	return "", errBackendNotFound
 }
 
-// isPortAvailable 判断端口是否可绑定且无监听者。
-func isPortAvailable(port int) bool {
-	addr := fmt.Sprintf("0.0.0.0:%d", port)
-	ln, err := net.Listen("tcp", addr)
+// isPortAvailable 判断 bindHost 上的端口是否可绑定且无监听者。
+func isPortAvailable(bindHost string, port int) bool {
+	if bindHost == "" {
+		bindHost = defaultBindHost
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(bindHost, strconv.Itoa(port)))
 	if err != nil {
 		return false
 	}
 	_ = ln.Close()
 
 	// Windows 上重复绑定欺骗可能让 AF_INET6 监听者漏过 AF_INET 探测，补一次。
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && bindHost == "0.0.0.0" {
 		ln6, err := net.Listen("tcp", fmt.Sprintf("[::]:%d", port))
 		if err != nil {
 			return false
@@ -234,29 +268,21 @@ func isPortAvailable(port int) bool {
 		_ = ln6.Close()
 	}
 
-	// 带 SO_REUSEADDR 时通配地址绑定可能成功而具体地址（127.0.0.1）仍有监听者，
-	// 用实际连接再确认：有已建立连接才证明真有监听者；超时/拒绝一律视为无监听
-	// （空闲端口在防火墙下也可能超时，不能把超时当占用）。
-	for _, host := range []string{"127.0.0.1", "::1"} {
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)), probeTimeout)
-		if err == nil {
-			_ = conn.Close()
-			return false
-		}
+	// Windows 允许在通配地址已监听时再绑定具体地址（反之亦然），绑定成功
+	// 不代表没有监听者，再用一次回环连接确认。超时/拒绝视为无监听（空闲端口
+	// 在防火墙下也可能超时，不能把超时当占用）。
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), probeTimeout)
+	if err == nil {
+		_ = conn.Close()
+		return false
 	}
 	return true
 }
 
-// pickAvailablePort 先试首选端口，再随机试高位端口；ctx 取消时尽快返回。
-func pickAvailablePort(ctx context.Context) (int, error) {
-	for _, p := range preferredPorts {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		if isPortAvailable(p) {
-			return p, nil
-		}
-	}
+// pickAvailablePort 在随机高位端口里找一个可用端口；ctx 取消时尽快返回。
+// 不再优先固定端口（5000 等）：固定端口容易与其他服务（如 macOS AirPlay）
+// 冲突，也让本机其他进程更容易猜到后端端口。
+func pickAvailablePort(ctx context.Context, bindHost string) (int, error) {
 	r := rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(os.Getpid())))
 	span := 65535 - ephemeralMin + 1
 	for i := 0; i < ephemeralTries; i++ {
@@ -264,7 +290,7 @@ func pickAvailablePort(ctx context.Context) (int, error) {
 			return 0, err
 		}
 		p := ephemeralMin + r.Intn(span)
-		if isPortAvailable(p) {
+		if isPortAvailable(bindHost, p) {
 			return p, nil
 		}
 	}
@@ -272,13 +298,13 @@ func pickAvailablePort(ctx context.Context) (int, error) {
 }
 
 // waitForPortRelease 等待端口在 budget 内重新可绑定。
-func waitForPortRelease(port int, budget time.Duration) {
+func waitForPortRelease(bindHost string, port int, budget time.Duration) {
 	if port == 0 {
 		return
 	}
 	deadline := time.Now().Add(budget)
 	for time.Now().Before(deadline) {
-		if isPortAvailable(port) {
+		if isPortAvailable(bindHost, port) {
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -333,6 +359,16 @@ func (m *BackendManager) waitForBackendReady(ctx context.Context, port int, gen 
 			if m.processExited() {
 				return false, nil
 			}
+			// 端口探测与子进程绑定之间存在窗口，另一个服务可能先占端口并
+			// 响应健康检查；短暂等待后再确认子进程仍存活且健康。
+			select {
+			case <-ctx.Done():
+				return false, nil
+			case <-time.After(readyConfirmDelay):
+			}
+			if m.processExited() || !checkBackendHealth(port) {
+				return false, nil
+			}
 			log.Printf("[backend] ready on port %d after %s", port, time.Since(start).Round(time.Millisecond))
 			return true, nil
 		}
@@ -381,10 +417,17 @@ func (m *BackendManager) exitChanForGeneration(gen uint64) <-chan struct{} {
 }
 
 // Start 启动后端（不等待就绪）。返回端口与 generation。
-// ctx 取消时在探测/启动前返回 ctx.Err()，避免退出过程中再拉起新进程。
+// 仅应由监督循环调用；ctx 取消时在探测/启动前返回 ctx.Err()，避免退出过程中再拉起新进程。
 func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
+	}
+	// 防御性检查：同一时刻只允许存在一个由本管理器托管的进程，避免旧进程失管。
+	m.mu.Lock()
+	alreadyRunning := m.cmd != nil
+	m.mu.Unlock()
+	if alreadyRunning {
+		return 0, 0, errors.New("backend is already running")
 	}
 	path, err := findBackendPath(m.backendPath, m.resourceDir)
 	if err != nil {
@@ -394,7 +437,7 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 		return 0, 0, err
 	}
 
-	port, err := pickAvailablePort(ctx)
+	port, err := pickAvailablePort(ctx, m.bindHost)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -405,7 +448,7 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 	prevPort := m.lastPort
 	m.mu.Unlock()
 	if prevPort != 0 && prevPort == port {
-		waitForPortRelease(port, portReleaseBudget)
+		waitForPortRelease(m.bindHost, port, portReleaseBudget)
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
@@ -427,31 +470,52 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 		setUnixProcessGroup(cmd)
 	}
 
-	stdout, err := cmd.StdoutPipe()
+	// 自建管道而不是 StdoutPipe/StderrPipe：后者要求读取完成前不能调用
+	// cmd.Wait，而 Wait 又需要与读取并行（后端派生的孙进程可能继承管道，
+	// 阻塞读取直到孙进程退出）。自建管道由本侧关闭写端，Wait 只等待子进程。
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		return 0, 0, err
 	}
-	stderr, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return 0, 0, err
 	}
 	// 保持 stdin 写端打开：关闭它即通知后端优雅退出；外壳崩溃时 OS 也会关闭，
 	// 后端读到 EOF 后自行退出，避免 Unix 上留下孤儿后端。
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		return 0, 0, err
+	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	closeAll := func() {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+		_ = stdin.Close()
 	}
 
 	m.clearStderrTail()
 
 	if err := ctx.Err(); err != nil {
-		_ = stdin.Close()
+		closeAll()
 		return 0, 0, err
 	}
 	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
+		closeAll()
 		return 0, 0, fmt.Errorf("spawn backend %s: %w", path, err)
 	}
+	// 父进程只保留读端，关闭写端副本，子进程退出后读取才能收到 EOF。
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 
 	exitCh := make(chan struct{})
 	gen := m.generation.Add(1)
@@ -469,13 +533,32 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 	attachJobObject(cmd.Process.Pid)
 
 	// 持续读取管道，避免管道缓冲写满阻塞后端；同时把日志落到文件并保留 tail。
-	go m.drainPipes(stdout, stderr)
+	drained := make(chan struct{})
+	go func() {
+		m.drainPipes(stdoutR, stderrR)
+		close(drained)
+	}()
 
 	// 监视进程退出：仅负责关闭退出通道，重启决策统一由监督循环负责。
 	go func(c *exec.Cmd, g uint64, ch chan struct{}) {
-		_ = c.Wait()
+		err := c.Wait()
 		close(ch)
-		log.Printf("[backend] process generation %d (pid %d) exited", g, c.Process.Pid)
+		if err != nil {
+			log.Printf("[backend] process generation %d (pid %d) exited: %v", g, c.Process.Pid, err)
+		} else {
+			log.Printf("[backend] process generation %d (pid %d) exited", g, c.Process.Pid)
+		}
+		// 给读取端一点时间排空退出前的最后输出；若孙进程继承了管道导致
+		// 读取不结束，关闭读端强制解除阻塞（close 会让读取返回 ErrClosed）。
+		select {
+		case <-drained:
+		case <-time.After(pipeDrainGrace):
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			<-drained
+		}
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
 	}(cmd, gen, exitCh)
 
 	return port, gen, nil
@@ -537,7 +620,7 @@ func (m *BackendManager) consumePipe(r io.Reader, prefix string) {
 			flush()
 		}
 		if err != nil {
-			if err != io.EOF {
+			if err != io.EOF && !errors.Is(err, os.ErrClosed) {
 				log.Printf("[backend:%s] pipe read error: %v", prefix, err)
 			}
 			return
@@ -633,14 +716,14 @@ func (m *BackendManager) stopCmd(cmd *exec.Cmd, exited <-chan struct{}, stdin io
 }
 
 // Restart 请求监督循环重启后端并返回新端口与 generation（就绪后返回）。
-// 监督循环未运行时退化为串行 Stop + Start。
+// 必须由监督循环处理：未运行时直接报错，不再退化为 Stop+Start，
+// 否则会与监督循环启动时的 Start 并发，导致两个后端进程同时存在。
 func (m *BackendManager) Restart(ctx context.Context) (int, uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
 	if !m.supervised.Load() {
-		m.Stop()
-		return m.Start(ctx)
+		return 0, 0, errSupervisorNotRunning
 	}
 
 	req := restartRequest{result: make(chan restartResult, 1)}
@@ -657,6 +740,18 @@ func (m *BackendManager) Restart(ctx context.Context) (int, uint64, error) {
 	}
 }
 
+// StartSupervised 同步标记监督循环已启动，再异步运行它。
+// 调用方应在注册任何会触发 Restart 的入口（快捷键等）之前调用，
+// 保证 Restart 不会观察到 supervised=false。
+func (m *BackendManager) StartSupervised(ctx context.Context, onReady func(port int)) bool {
+	if !m.supervised.CompareAndSwap(false, true) {
+		log.Printf("[backend] supervisor already running")
+		return false
+	}
+	go m.runSupervised(ctx, onReady)
+	return true
+}
+
 // RunSupervised 在 ctx 生命周期内监督后端：启动、等待就绪、意外退出时指数退避重启。
 // onReady 在每次后端就绪时被调用（参数是端口），用于把窗口指向后端。
 //
@@ -666,6 +761,10 @@ func (m *BackendManager) RunSupervised(ctx context.Context, onReady func(port in
 		log.Printf("[backend] RunSupervised already running")
 		return
 	}
+	m.runSupervised(ctx, onReady)
+}
+
+func (m *BackendManager) runSupervised(ctx context.Context, onReady func(port int)) {
 	defer func() {
 		m.supervised.Store(false)
 		m.doneOnce.Do(func() { close(m.done) })
@@ -719,6 +818,12 @@ func (m *BackendManager) RunSupervised(ctx context.Context, onReady func(port in
 		if err != nil {
 			reply(pending, restartResult{err: err})
 			pending = nil
+			// 内置后端缺失/不可执行是永久性错误：立即提示用户，不等待连续
+			// 失败达到阈值（仍会继续后台重试，便于用户修复安装后自动恢复）。
+			if errors.Is(err, errBackendNotFound) && !notified {
+				notified = true
+				m.notifyFailure(err)
+			}
 			if !backoff("start failed", err) {
 				stopAndExit(nil, ctx.Err())
 				return
