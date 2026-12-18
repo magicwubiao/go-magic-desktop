@@ -198,6 +198,9 @@ func main() {
 			StateKey:        "main", // mygo 内置窗口状态持久化
 		})
 		setWindow(win)
+		// 修正 mygo 窗口类 IconSm 沿用 32px 大图标导致任务管理器进程列表图标
+		// 被非等比拉伸的问题（详见 windowicon_windows.go）。
+		applyWindowIcons(win.NativeHandle())
 
 		// 关闭窗口：有托盘时隐藏窗口保留后端运行；显式退出（托盘/快捷键/系统）照常关闭。
 		win.OnClose(func(e *mygo.CloseEvent) {
