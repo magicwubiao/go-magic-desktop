@@ -25,7 +25,7 @@ import (
 //
 // 设计对齐原 Tauri 外壳的核心语义，但用纯 Go 实现：
 //   - 端口探测：优先 5000/5001/5002，否则 49152+ 随机高位端口
-//   - 启动命令：<backend> server --port <port> --host <host>（默认仅回环 127.0.0.1）
+//   - 启动命令：<backend> server --port <port> --host <host>（默认 0.0.0.0，支持手机扫码接入）
 //   - 健康检查：GET /api/health，2xx 且 status=="healthy" 视为就绪
 //   - 持续读取 stdout/stderr，避免管道写满导致后端阻塞
 //   - 优雅停止：关闭 stdin 管道通知后端退出（后端监视 stdin EOF），
@@ -47,9 +47,9 @@ const (
 	maxRestartTries    = 5
 	maxBackendLine     = 64 * 1024
 
-	// defaultBindHost 让后端默认只监听回环地址，不向局域网暴露服务；
-	// 需要手机扫码等局域网接入时可用 GOMAGIC_BIND_HOST=0.0.0.0 覆盖。
-	defaultBindHost = "127.0.0.1"
+	// defaultBindHost 监听所有 IPv4 网卡，手机扫码等局域网接入才拿得到扫码地址；
+	// 只允许本机访问时可用 GOMAGIC_BIND_HOST=127.0.0.1 覆盖。
+	defaultBindHost = "0.0.0.0"
 	// exitOnStdinEOFEnv 告诉后端：stdin 读到 EOF 时优雅退出（由外壳关闭管道触发）。
 	exitOnStdinEOFEnv = "GOMAGIC_EXIT_ON_STDIN_EOF"
 )
@@ -129,7 +129,7 @@ func NewBackendManager(backendPath, resourceDir string) *BackendManager {
 	}
 }
 
-// resolveBindHost 返回后端监听地址：GOMAGIC_BIND_HOST 覆盖，否则仅回环。
+// resolveBindHost 返回后端监听地址：GOMAGIC_BIND_HOST 覆盖，否则监听所有网卡。
 func resolveBindHost() string {
 	if h := strings.TrimSpace(os.Getenv("GOMAGIC_BIND_HOST")); h != "" {
 		return h
