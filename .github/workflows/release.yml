@@ -76,7 +76,7 @@ jobs:
       - name: Checkout go-magic 后端源码
         env:
           BACKEND_REPO: ${{ vars.BACKEND_REPO || 'magicwubiao/go-magic' }}
-          BACKEND_REF: ${{ vars.BACKEND_REF || '8f62c3bfbd8aca6043c6220b444f6220e33c6ac9' }}
+          BACKEND_REF: ${{ vars.BACKEND_REF || 'e8b7ed609cc1fd566b4194a0b51e505a5ee36096' }}
         run: |
           repo="$GITHUB_WORKSPACE/../go-magic"
           rm -rf "$repo"
