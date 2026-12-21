@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # 把 go-magic 后端交叉编译到 mygo 的平台资源目录。
 #
-# mygo 的平台资源约定（resources/<os>-<arch>/）：
-#   resources/windows-amd64/go-magic.exe
-#   resources/windows-arm64/go-magic.exe
-#   resources/darwin-amd64/go-magic
-#   resources/darwin-arm64/go-magic
-#   resources/linux-amd64/go-magic
-#   resources/linux-arm64/go-magic
-# mygo build 会按目标平台把这些目录合并进对应安装包，实现"一个后端二进制/平台"。
+# mygo 的平台资源约定（resources/<os>-<arch>/），打包后会合并到安装目录的 backend/：
+#   resources/windows-amd64/backend/go-magic.exe
+#   resources/windows-arm64/backend/go-magic.exe
+#   resources/darwin-amd64/backend/go-magic
+#   resources/darwin-arm64/backend/go-magic
+#   resources/linux-amd64/backend/go-magic
+#   resources/linux-arm64/backend/go-magic
+# mygo build 会按目标平台把这些目录合并进对应安装包（安装目录/backend/go-magic），
+# 实现"一个后端二进制/平台"，同时不把后端和主程序混在安装根目录。
 
 set -euo pipefail
 
@@ -64,12 +65,12 @@ build_target() {
   local target="$1"
   local goos="${target%/*}"
   local goarch="${target#*/}"
-  local outdir="$ROOT/resources/${goos}-${goarch}"
+  local outdir="$ROOT/resources/${goos}-${goarch}/backend"
   local name="go-magic"
   [ "$goos" = "windows" ] && name="go-magic.exe"
 
   mkdir -p "$outdir"
-  info "==> 编译后端 ${goos}/${goarch} -> resources/${goos}-${goarch}/${name}"
+  info "==> 编译后端 ${goos}/${goarch} -> resources/${goos}-${goarch}/backend/${name}"
   (
     cd "$GO_MAGIC_DIR"
     CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
@@ -82,12 +83,13 @@ for t in "${TARGETS[@]}"; do
   build_target "$t"
 done
 
-# 兼容开发期：把当前平台后端也放到 resources/ 根目录（go run / go test 直接使用）。
+# 兼容开发期：把当前平台后端也放到 resources/ 根目录（go run / go test 直接使用；
+# 该位置已被 mygo.config.ts 的 resourcesExclude 排除，不会进安装包）。
 HOST_GOOS="$(go env GOOS)"
 HOST_GOARCH="$(go env GOARCH)"
 HOST_NAME="go-magic"
 [ "$HOST_GOOS" = "windows" ] && HOST_NAME="go-magic.exe"
-HOST_SRC="$ROOT/resources/${HOST_GOOS}-${HOST_GOARCH}/${HOST_NAME}"
+HOST_SRC="$ROOT/resources/${HOST_GOOS}-${HOST_GOARCH}/backend/${HOST_NAME}"
 if [ -f "$HOST_SRC" ]; then
   cp -f "$HOST_SRC" "$ROOT/resources/${HOST_NAME}"
   ok "==> 当前平台后端就位：resources/${HOST_NAME}"

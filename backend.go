@@ -202,14 +202,17 @@ func backendBinaryName() string {
 }
 
 // findBackendPath 按优先级查找后端可执行文件：
-// 显式路径 -> mygo 资源目录（打包后）-> 可执行文件同目录 -> 同目录/resources。
+// 显式路径 -> mygo 资源目录下的 backend/（打包后）-> mygo 资源目录根（开发期）
+// -> 可执行文件同目录的 backend/ -> 同目录 -> 同目录/resources。
 // 不再回退 PATH，也不检查可执行文件的上级目录：打包安装目录的上级目录
 // （如 %LOCALAPPDATA%\Programs）通常用户可写，缺失内置后端时不应执行
 // 那里被放置的二进制。
 //
 // resourceDir 来自 mygo.App.Path(mygo.PathResources)：
-//   - 打包后 macOS 为 <App>.app/Contents/Resources，Windows/Linux 为安装目录；
-//   - go run / go test 下为项目 resources/ 目录。
+//   - 打包后 macOS 为 <App>.app/Contents/Resources，Windows/Linux 为安装目录，
+//     后端位于其下 backend/go-magic(.exe)；
+//   - go run / go test 下为项目 resources/ 目录，当前平台后端直接放在其根目录
+//     （脚本生成的开发期产物，不随安装包分发）。
 //
 // 必须优先于 exe 相对路径，否则 macOS app bundle 中找不到后端。
 func findBackendPath(explicit, resourceDir string) (string, error) {
@@ -221,6 +224,7 @@ func findBackendPath(explicit, resourceDir string) (string, error) {
 	}
 	if resourceDir != "" {
 		candidates = append(candidates,
+			filepath.Join(resourceDir, "backend", name),
 			filepath.Join(resourceDir, name),
 			filepath.Join(resourceDir, "resources", name),
 		)
@@ -228,6 +232,7 @@ func findBackendPath(explicit, resourceDir string) (string, error) {
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
 		candidates = append(candidates,
+			filepath.Join(dir, "backend", name),
 			filepath.Join(dir, name),
 			filepath.Join(dir, "resources", name),
 		)

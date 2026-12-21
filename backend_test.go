@@ -249,18 +249,48 @@ func TestFindBackendPath(t *testing.T) {
 		t.Errorf("explicit path = %q, want %q", got, want)
 	}
 
-	// 打包后的关键布局：<resourceDir>/<name>。
+	// 打包后的关键布局：<resourceDir>/backend/<name>（后端放子目录，避免与主程序混淆）。
 	resDir := t.TempDir()
-	resBin := filepath.Join(resDir, name)
+	backendDir := filepath.Join(resDir, "backend")
+	if err := os.MkdirAll(backendDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resBin := filepath.Join(backendDir, name)
 	if err := os.WriteFile(resBin, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	got, err = findBackendPath("", resDir)
 	if err != nil {
-		t.Fatalf("resource dir path not found: %v", err)
+		t.Fatalf("resource dir backend path not found: %v", err)
 	}
 	if want, _ := filepath.Abs(resBin); got != want {
-		t.Errorf("resource dir path = %q, want %q", got, want)
+		t.Errorf("resource dir backend path = %q, want %q", got, want)
+	}
+
+	// 开发期兼容布局：<resourceDir>/<name>（resources 根目录，不随安装包分发）。
+	devResDir := t.TempDir()
+	devBin := filepath.Join(devResDir, name)
+	if err := os.WriteFile(devBin, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err = findBackendPath("", devResDir)
+	if err != nil {
+		t.Fatalf("resource dir dev path not found: %v", err)
+	}
+	if want, _ := filepath.Abs(devBin); got != want {
+		t.Errorf("resource dir dev path = %q, want %q", got, want)
+	}
+
+	// backend/ 布局优先于根目录同名文件（防止旧版本残留误导）。
+	if err := os.WriteFile(filepath.Join(resDir, name), []byte("stale"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err = findBackendPath("", resDir)
+	if err != nil {
+		t.Fatalf("resource dir backend path not found: %v", err)
+	}
+	if want, _ := filepath.Abs(resBin); got != want {
+		t.Errorf("resource dir backend path = %q, want %q (should prefer backend/)", got, want)
 	}
 
 	// 缺失时应报错，而不是回退 PATH 里的任意 go-magic。

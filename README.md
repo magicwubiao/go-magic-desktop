@@ -30,15 +30,17 @@
 │   └── release.yml     # 打 tag 自动构建/签名/发布
 ├── LICENSE             # MIT
 ├── secrets/            # [不入库] 更新签名私钥
+├── design/
+│   └── tray.miora      # 托盘图标设计源文件（仅设计期保留，不随应用分发）
 ├── resources/
-│   ├── icon.png
-│   ├── tray.png
-│   ├── windows-amd64/go-magic.exe   # 平台专属后端（构建生成）
-│   ├── windows-arm64/go-magic.exe
-│   ├── darwin-amd64/go-magic
-│   ├── darwin-arm64/go-magic
-│   ├── linux-amd64/go-magic
-│   └── linux-arm64/go-magic
+│   ├── icon.png        # 应用图标（仅构建期生成 exe/AppIcon.icns，不分发）
+│   ├── tray.png        # 托盘图标（//go:embed 进主程序，不分发）
+│   ├── windows-amd64/backend/go-magic.exe   # 平台专属后端（构建生成）
+│   ├── windows-arm64/backend/go-magic.exe
+│   ├── darwin-amd64/backend/go-magic
+│   ├── darwin-arm64/backend/go-magic
+│   ├── linux-amd64/backend/go-magic
+│   └── linux-arm64/backend/go-magic
 └── dist/               # [不入库] 安装包输出
 ```
 
@@ -102,6 +104,8 @@ git push origin v1.2.0
 
 配置 `updates` 后，每个平台还会生成签名更新清单 `update-<platform>.json`、增量更新（delta）和一键安装脚本。已安装的应用可自更新。
 
+Windows 安装目录（`%LOCALAPPDATA%\Programs\Go Magic`）保持精简：`Go Magic.exe`（主程序）、`backend\go-magic.exe`（内置后端）、`Uninstall.exe`（卸载程序）和 `.mygo-files`（自更新用的文件清单，勿删）。`icon.png`、`tray.png`、`tray.miora` 等仅构建/设计期使用的文件不会随安装包分发（由 `mygo.config.ts` 的 `resourcesExclude` 排除）。
+
 ## 工作方式
 
 1. 启动即显示内嵌 splash 窗口，后端在后台启动。
@@ -109,7 +113,7 @@ git push origin v1.2.0
 3. 后端以 `<binary> server --port <port> --host <host>` 启动：`--host` 默认 `0.0.0.0`（支持「手机扫码访问」等局域网接入）；只需要本机访问时设置 `GO_MAGIC_BIND_HOST=127.0.0.1`（兼容旧名 `GOMAGIC_BIND_HOST`；仅接受 `127.0.0.1`/`localhost`/`0.0.0.0`，其他值会回退默认值并记日志）。外壳会注入 `GO_MAGIC_DESKTOP_SHELL=1`，后端据此只允许回环地址调用首次初始化接口 `/api/auth/setup`，避免同网段主机抢先设置管理员密码。工作目录统一为 mygo 用户数据目录（可写，不放进安装目录/签名 bundle）。不再设置已废弃的 `GOMAGIC_PORT`。
 4. 后台轮询 `GET /api/health`，2xx 且 JSON `status=="healthy"` 即就绪，窗口导航到 `http://127.0.0.1:<port>`（后端重启后保留当前 path/query/hash）。
    单次启动等待超过 60 秒仍不就绪会主动停止该进程并退避重试；连续失败 5 次后弹窗提示原因、最近 stderr 与日志路径（仍会继续后台重试）。
-5. 后端定位优先级：显式路径 → mygo 资源目录（打包后 / go run 的 `resources/`）→ exe 相对目录。**不再回退 PATH，也不检查安装目录的上级目录**：内置后端缺失时明确报错，避免跑起机器上任意版本的 go-magic，或被放置在用户可写上级目录中的二进制。平台专属后端由 mygo 按目标平台从 `resources/<os>-<arch>/` 合并。
+5. 后端定位优先级：显式路径 → mygo 资源目录下的 `backend/`（打包后）→ 资源目录根（开发期）→ exe 相对目录（`backend/`、同目录、同目录 `resources/`）。**不再回退 PATH，也不检查安装目录的上级目录**：内置后端缺失时明确报错，避免跑起机器上任意版本的 go-magic，或被放置在用户可写上级目录中的二进制。平台专属后端由 mygo 按目标平台从 `resources/<os>-<arch>/backend/` 合并到安装目录的 `backend/`。
 6. 外部链接仅白名单协议（`http`/`https`/`mailto`）用系统默认浏览器打开；其余导航一律拦截。仅“本机回环地址 + 当前后端端口”（及 `data:`/`mygo:` 自身页面）留在窗口内，其他 host 或本地端口都视为外部。
 7. 窗口位置/大小/最大化状态由 mygo 的 `StateKey: "main"` 自动持久化。关闭窗口默认隐藏到托盘（后端与进行中的任务继续运行），托盘菜单可“显示主窗口/退出 Go Magic”；左键单击托盘图标也会恢复/置前主窗口。托盘图标使用独立的 32×32 透明底模板图 `resources/tray.png`（随任务栏明暗自动反色），不再直接用 512px 应用图标缩放。托盘创建失败时退化为关闭即退出。`Ctrl+Alt+Q`、托盘“退出”、系统退出走正常退出流程。
 8. 单实例：再次双击图标不会新起外壳和后端（避免多个后端争用同一 `~/.magic` 数据目录、快捷键与日志），而是把已运行实例的主窗口恢复/置前（最小化/隐藏则还原）。启动时全局快捷键注册失败会记入日志，并在“关于”对话框中列出。

@@ -14,9 +14,7 @@ go-magic-desktop
 # 后端二进制（由 scripts/build-backends.sh 交叉编译，不入库）
 resources/go-magic.exe
 resources/go-magic
-resources/windows-*/go-magic.exe
-resources/darwin-*/go-magic
-resources/linux-*/go-magic
+resources/*-*/backend/
 
 # 自动更新签名私钥（绝不入库；公钥内置在 mygo.config.ts）
 secrets/

@@ -36,11 +36,15 @@ export default {
   icon: "resources/icon.png",
   out: "dist",
 
-  // 后端二进制放在 resources/<os>-<arch>/ 平台专属目录，由 mygo 按目标平台
-  // 自动合并（合并后位于资源根，名为 go-magic / go-magic.exe）。
-  // resources 根目录里的 go-magic(.exe) 仅是 go run/go test 开发期产物，
-  // 打包时排除，避免把当前平台的后端混进其他平台安装包。
-  resourcesExclude: ["go-magic", "go-magic.exe"],
+  // 后端二进制放在 resources/<os>-<arch>/backend/ 平台专属目录，由 mygo 按目标平台
+  // 自动合并到安装目录的 backend/go-magic(.exe)，避免与主程序 Go Magic.exe 混在
+  // 安装根目录、让用户分不清该启动哪个。
+  // 以下仅开发/构建期使用的文件不随安装包分发，保持安装目录整洁：
+  //   - go-magic(.exe)：resources 根目录的当前平台后端，只是 go run/go test 的开发期产物；
+  //   - icon.png：构建时已生成进 exe 图标 / AppIcon.icns，运行期不再读取；
+  //   - tray.png：已通过 //go:embed 编进主程序（见 main.go）；
+  //   - tray.miora：托盘图标设计源文件（已移出 resources，这里防御性保留）。
+  resourcesExclude: ["go-magic", "go-magic.exe", "icon.png", "tray.png", "tray.miora"],
 
   // 签名更新的自动更新：从 GitHub Releases 读取更新清单。
   updates: {
