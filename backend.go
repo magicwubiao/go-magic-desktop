@@ -69,6 +69,9 @@ var (
 	errBackendNotFound      = errors.New("go-magic backend binary not found")
 	errNoPort               = errors.New("no available port for backend")
 	errSupervisorNotRunning = errors.New("backend supervisor is not running")
+	// errRestartSuperseded 表示手动重启请求被更晚的重启请求取代：
+	// 属于正常交错而非失败，调用方不应向用户弹“重启失败”。
+	errRestartSuperseded = errors.New("backend restart superseded")
 )
 
 // healthHTTPClient 复用连接做健康检查；禁用 keep-alive 避免复用到旧后端的连接。
@@ -101,6 +104,9 @@ type BackendManager struct {
 	generation atomic.Uint64
 	stderrTail []string
 	tailMu     sync.Mutex
+	// knownPorts 记录本管理器曾启动过后端的端口：随机端口每次启动可能不同，
+	// 重启窗口期内页面仍指向旧端口，导航白名单需要认可这些历史端口。
+	knownPorts map[int]struct{}
 
 	// backendPath 可在构造时指定；为空时自动查找。
 	backendPath string
@@ -156,9 +162,13 @@ func resolveBindHost() string {
 	if h == "" {
 		return defaultBindHost
 	}
-	switch h {
-	case "127.0.0.1", "localhost", "0.0.0.0":
-		return h
+	switch strings.ToLower(h) {
+	case "127.0.0.1", "0.0.0.0":
+		return strings.ToLower(h)
+	case "localhost":
+		// 归一化为 127.0.0.1：窗口导航与健康检查固定走 127.0.0.1，
+		// 而 localhost 可能被解析到 ::1，后端只绑该地址时健康检查永远失败。
+		return "127.0.0.1"
 	}
 	log.Printf("[backend] ignoring unsupported bind host %q; using %s", h, defaultBindHost)
 	return defaultBindHost
@@ -269,12 +279,15 @@ func isPortAvailable(bindHost string, port int) bool {
 	_ = ln.Close()
 
 	// Windows 上重复绑定欺骗可能让 AF_INET6 监听者漏过 AF_INET 探测，补一次。
+	// 只有端口确实被占用才判为不可用：禁用 IPv6 的机器上 bind [::] 必然失败，
+	// 若把这类错误当成占用，所有端口都会被判不可用、后端永远起不来。
 	if runtime.GOOS == "windows" && bindHost == "0.0.0.0" {
 		ln6, err := net.Listen("tcp", fmt.Sprintf("[::]:%d", port))
-		if err != nil {
+		if err == nil {
+			_ = ln6.Close()
+		} else if isAddrInUse(err) {
 			return false
 		}
-		_ = ln6.Close()
 	}
 
 	// Windows 允许在通配地址已监听时再绑定具体地址（反之亦然），绑定成功
@@ -534,6 +547,10 @@ func (m *BackendManager) Start(ctx context.Context) (int, uint64, error) {
 	m.stdin = stdin
 	m.port = port
 	m.lastPort = port
+	if m.knownPorts == nil {
+		m.knownPorts = make(map[int]struct{})
+	}
+	m.knownPorts[port] = struct{}{}
 	m.mu.Unlock()
 
 	log.Printf("[backend] spawned PID %d on port %d (%s, host=%s)", cmd.Process.Pid, port, path, m.bindHost)
@@ -667,6 +684,19 @@ func (m *BackendManager) Port() int {
 	return m.port
 }
 
+// OwnsPort 报告 port 是否为本管理器启动过后端的端口。
+// 用于导航白名单：后端停止/重启期间 Port() 为 0 或已变更，但页面仍可能
+// 指向本次运行中用过的旧端口，这些地址仍应留在窗口内而不是交给系统浏览器。
+func (m *BackendManager) OwnsPort(port int) bool {
+	if port <= 0 {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.knownPorts[port]
+	return ok
+}
+
 // Stop 停止当前后端（应用退出路径调用）。幂等。
 func (m *BackendManager) Stop() {
 	m.stopCurrent()
@@ -793,8 +823,10 @@ func (m *BackendManager) runSupervised(ctx context.Context, onReady func(port in
 	}
 
 	// backoff 记录一次失败、达阈值时通知一次，并等待退避时间。
-	// 返回 false 表示 ctx 已取消，调用方应清理后退出。
-	backoff := func(phase string, cause error) bool {
+	// 返回 false 表示 ctx 已取消，调用方应清理后退出；
+	// 若等待期间收到手动重启请求，则立即结束等待并通过 req 返回，
+	// 由调用方继续下一轮 Start 并回复该请求（避免快捷键在退避期静默等待）。
+	backoff := func(phase string, cause error) (ok bool, req *restartRequest) {
 		delay := restartDelay(failStreak)
 		if failStreak < maxRestartTries {
 			failStreak++
@@ -808,7 +840,17 @@ func (m *BackendManager) runSupervised(ctx context.Context, onReady func(port in
 			notified = true
 			m.notifyFailure(cause)
 		}
-		return sleepCtx(ctx, delay)
+		t := time.NewTimer(delay)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return false, nil
+		case <-t.C:
+			return true, nil
+		case r := <-m.restartReq:
+			log.Printf("[backend] manual restart requested during %s backoff", phase)
+			return true, &r
+		}
 	}
 
 	stopAndExit := func(pr *restartRequest, cause error) {
@@ -833,9 +875,13 @@ func (m *BackendManager) runSupervised(ctx context.Context, onReady func(port in
 				notified = true
 				m.notifyFailure(err)
 			}
-			if !backoff("start failed", err) {
+			ok, req := backoff("start failed", err)
+			if !ok {
 				stopAndExit(nil, ctx.Err())
 				return
+			}
+			if req != nil {
+				pending = req
 			}
 			continue
 		}
@@ -843,7 +889,7 @@ func (m *BackendManager) runSupervised(ctx context.Context, onReady func(port in
 		ready, reqDuringStart := m.waitForBackendReady(ctx, port, gen, m.restartReq)
 		if reqDuringStart != nil {
 			// 启动尚未就绪时收到手动重启：放弃本次启动，改由新请求驱动。
-			reply(pending, restartResult{err: errors.New("backend restart superseded")})
+			reply(pending, restartResult{err: errRestartSuperseded})
 			m.stopCurrent()
 			pending = reqDuringStart
 			continue
@@ -862,9 +908,13 @@ func (m *BackendManager) runSupervised(ctx context.Context, onReady func(port in
 				stopAndExit(nil, err)
 				return
 			}
-			if !backoff("backend not ready", cause) {
+			ok, req := backoff("backend not ready", cause)
+			if !ok {
 				stopAndExit(nil, ctx.Err())
 				return
+			}
+			if req != nil {
+				pending = req
 			}
 			continue
 		}
@@ -906,9 +956,13 @@ func (m *BackendManager) runSupervised(ctx context.Context, onReady func(port in
 			stopAndExit(nil, ctx.Err())
 			return
 		}
-		if !backoff("backend exited", errors.New("backend exited unexpectedly")) {
+		ok, req := backoff("backend exited", errors.New("backend exited unexpectedly"))
+		if !ok {
 			stopAndExit(nil, ctx.Err())
 			return
+		}
+		if req != nil {
+			pending = req
 		}
 	}
 }

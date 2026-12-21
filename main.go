@@ -222,7 +222,7 @@ func main() {
 
 		// 导航拦截：本地后端链接留在窗口内，其他链接用系统浏览器打开。
 		win.Page().OnWillNavigate(func(e *mygo.NavigateEvent) {
-			if isInternalURL(e.URL, backendMgr.Port()) {
+			if isInternalURLForPorts(e.URL, backendMgr.Port(), backendMgr.OwnsPort) {
 				return
 			}
 			// 非内部导航一律拦截；仅白名单外部协议交给系统处理，
@@ -235,8 +235,27 @@ func main() {
 			}
 		})
 
-		// target=_blank / window.open：仅安全外部链接交给系统浏览器，不新开应用窗口。
+		// target=_blank / window.open：站内链接在主窗口内打开（不新开应用窗口，
+		// 也不交给系统浏览器——系统浏览器里没有 WebView 的会话，且会暴露
+		// 127.0.0.1 后端地址）；仅安全外部链接交给系统浏览器。
 		win.Page().SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
+			target := req.URL
+			// 相对地址的 window.open 先解析到当前后端地址，便于在主窗口加载。
+			if strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "//") {
+				if p := backendMgr.Port(); p > 0 {
+					target = fmt.Sprintf("http://127.0.0.1:%d%s", p, target)
+				}
+			}
+			if isInternalURLForPorts(target, backendMgr.Port(), backendMgr.OwnsPort) {
+				go func(t string) {
+					if w := getWindow(); w != nil && !w.IsDestroyed() {
+						if err := w.Page().LoadURL(t); err != nil {
+							log.Printf("[ui] load popup target %q: %v", t, err)
+						}
+					}
+				}(target)
+				return nil
+			}
 			if isSafeExternalURL(req.URL) {
 				go openExternal(req.URL)
 			} else if req.URL != "" {
@@ -264,6 +283,14 @@ func main() {
 // 不再按 host 宽松放行任意端口：否则本机其他服务会被加载进 WebView；
 // 协议相对 URL（//host/...）也不属于应用内路径。
 func isInternalURL(raw string, backendPort int) bool {
+	return isInternalURLForPorts(raw, backendPort, nil)
+}
+
+// isInternalURLForPorts 与 isInternalURL 相同，并在 owns 非空时额外认可
+// owns(port) 为真的回环端口。后端随机端口每次启动都可能变化，停止/重启窗口期
+// 内 Port() 为 0 或已是新端口，但页面仍指向本次运行中用过的旧端口；
+// 这些地址仍属于本应用，不能当成外部链接交给系统浏览器。
+func isInternalURLForPorts(raw string, backendPort int, owns func(int) bool) bool {
 	if raw == "" {
 		return false
 	}
@@ -281,7 +308,7 @@ func isInternalURL(raw string, backendPort int) bool {
 	default:
 		return false
 	}
-	if backendPort <= 0 || !isLoopbackHost(u.Hostname()) {
+	if !isLoopbackHost(u.Hostname()) {
 		return false
 	}
 	portStr := u.Port()
@@ -289,7 +316,13 @@ func isInternalURL(raw string, backendPort int) bool {
 		return false
 	}
 	port, err := strconv.Atoi(portStr)
-	return err == nil && port == backendPort
+	if err != nil || port <= 0 {
+		return false
+	}
+	if backendPort > 0 && port == backendPort {
+		return true
+	}
+	return owns != nil && owns(port)
 }
 
 func isLoopbackHost(host string) bool {
@@ -468,7 +501,7 @@ func registerShortcuts(backendMgr *BackendManager, ctx context.Context, getWindo
 				port, gen, err := backendMgr.Restart(ctx)
 				if err != nil {
 					// 退出流程中 ctx 被取消属于正常现象，不要弹出“重启失败”。
-					if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, errRestartSuperseded) || ctx.Err() != nil {
 						return
 					}
 					log.Printf("[shortcut] backend restart failed: %v", err)
@@ -675,6 +708,19 @@ func sanitizeInternalPath(p string) string {
 	return p
 }
 
+// truncateForDialog 把过长的单行文本截断到 max 个字符（按 rune 计）并加省略号，
+// 避免一条超长后端日志把失败提示对话框撑爆。完整内容仍保留在日志文件中。
+func truncateForDialog(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}
+
 // formatBackendFailure 组装连续启动失败时的用户提示（原因 + 最近 stderr + 日志路径）。
 func formatBackendFailure(mgr *BackendManager, err error) string {
 	var b strings.Builder
@@ -687,7 +733,12 @@ func formatBackendFailure(mgr *BackendManager, err error) string {
 	}
 	if len(tail) > 0 {
 		b.WriteString(tr("backend.failStderr"))
-		b.WriteString(strings.Join(tail, "\n"))
+		for i, line := range tail {
+			if i > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(truncateForDialog(line, 400))
+		}
 	}
 	if lp := logFilePath(); lp != "" {
 		b.WriteString(tr("backend.failLogPath"))

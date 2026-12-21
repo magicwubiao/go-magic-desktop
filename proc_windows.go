@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"os/exec"
 	"strconv"
@@ -60,6 +61,12 @@ func attachJobObject(pid int) {
 		return
 	}
 	log.Printf("[backend] attached PID %d to kill-on-close job object", pid)
+}
+
+// isAddrInUse 报告 err 是否为“地址已被占用”类错误。
+// Windows 上 net 返回的是 WSAEADDRINUSE，不与 syscall.EADDRINUSE 相等。
+func isAddrInUse(err error) bool {
+	return errors.Is(err, windows.WSAEADDRINUSE) || errors.Is(err, syscall.EADDRINUSE)
 }
 
 func createBackendJob() (windows.Handle, error) {

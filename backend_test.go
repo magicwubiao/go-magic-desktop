@@ -127,6 +127,37 @@ func TestIsInternalURL(t *testing.T) {
 	}
 }
 
+func TestIsInternalURLForPorts(t *testing.T) {
+	owned := map[int]bool{5000: true}
+	owns := func(p int) bool { return owned[p] }
+	cases := []struct {
+		url  string
+		port int
+		want bool
+	}{
+		// 重启窗口期 Port() 已变化或为 0，但旧端口仍属于本应用：留在窗口内。
+		{"http://127.0.0.1:5000/chat", 0, true},
+		{"http://127.0.0.1:5000/chat", 5001, true},
+		{"http://localhost:5000/", 5001, true},
+		// 非本应用端口仍然走外部浏览器。
+		{"http://127.0.0.1:8080/", 5001, false},
+		{"http://192.168.1.5:5000/", 5000, false},
+	}
+	for _, tc := range cases {
+		got := isInternalURLForPorts(tc.url, tc.port, owns)
+		if got != tc.want {
+			t.Errorf("isInternalURLForPorts(%q, %d) = %v, want %v", tc.url, tc.port, got, tc.want)
+		}
+		if !tc.want && isInternalURL(tc.url, tc.port) {
+			t.Errorf("isInternalURL(%q, %d) should stay false", tc.url, tc.port)
+		}
+	}
+	// 不传 owns 时保持单端口语义：后端未就绪（端口 0）不放行。
+	if isInternalURLForPorts("http://127.0.0.1:5000/", 0, nil) {
+		t.Error("without owns callback, port 5000 must not be internal when backend port is 0")
+	}
+}
+
 func TestIsSafeExternalURL(t *testing.T) {
 	tests := []struct {
 		url  string
@@ -349,6 +380,12 @@ func TestResolveBindHost(t *testing.T) {
 	t.Setenv("GO_MAGIC_BIND_HOST", "127.0.0.1")
 	if got := resolveBindHost(); got != "127.0.0.1" {
 		t.Errorf("new override bind host = %q, want 127.0.0.1", got)
+	}
+	// localhost 归一化为 127.0.0.1：窗口导航与健康检查固定走 127.0.0.1，
+	// 不能让 --host localhost 解析到 ::1 后永远无法就绪。
+	t.Setenv("GO_MAGIC_BIND_HOST", "localhost")
+	if got := resolveBindHost(); got != "127.0.0.1" {
+		t.Errorf("localhost bind host = %q, want 127.0.0.1", got)
 	}
 	// 具体局域网 IP 不被支持（窗口/健康检查固定走回环），应回退默认值。
 	t.Setenv("GO_MAGIC_BIND_HOST", "192.168.1.5")
@@ -630,6 +667,35 @@ func TestRestartWithoutSupervisor(t *testing.T) {
 	mgr := NewBackendManager("", "")
 	if _, _, err := mgr.Restart(context.Background()); !errors.Is(err, errSupervisorNotRunning) {
 		t.Fatalf("Restart without supervisor error = %v, want errSupervisorNotRunning", err)
+	}
+}
+
+// TestOwnsPort 验证端口归属记录：启动过的端口在停止/重启后仍被认可，
+// 未使用过的端口不被认可（导航白名单据此判断站内/站外）。
+func TestOwnsPort(t *testing.T) {
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOMAGIC_TEST_HELPER", "1")
+
+	mgr := NewBackendManager(testBin, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if mgr.OwnsPort(0) || mgr.OwnsPort(8080) {
+		t.Fatal("unused ports must not be owned")
+	}
+	port, _, err := mgr.Start(ctx)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer mgr.Stop()
+	if !mgr.OwnsPort(port) {
+		t.Errorf("OwnsPort(%d) = false after Start", port)
+	}
+	mgr.Stop()
+	if !mgr.OwnsPort(port) {
+		t.Errorf("OwnsPort(%d) = false after Stop; old port must stay internal", port)
 	}
 }
 

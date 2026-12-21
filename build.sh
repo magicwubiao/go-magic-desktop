@@ -37,6 +37,9 @@ MYGO_VERSION_PKG="github.com/egoist/mygo/cmd/mygo@v0.11.1"
 DEFAULT_VERSION="0.1.0"
 _version_from_git="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null | sed 's/^v//' || true)"
 VERSION="${VERSION:-${_version_from_git:-$DEFAULT_VERSION}}"
+# 导出给 mygo.config.ts（Node 直接求值 process.env.VERSION），
+# 避免绕过 -version 参数时配置里的版本仍是占位值。
+export VERSION
 GIT_COMMIT="$(git rev-parse --short=8 HEAD 2>/dev/null || echo unknown)"
 BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # 后端源码提交：写入关于信息，便于核对发布产物对应哪个 go-magic 版本。

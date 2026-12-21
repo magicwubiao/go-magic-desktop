@@ -3,10 +3,16 @@
 package main
 
 import (
+	"errors"
 	"os/exec"
 	"os/signal"
 	"syscall"
 )
+
+// isAddrInUse 报告 err 是否为“地址已被占用”类错误。
+func isAddrInUse(err error) bool {
+	return errors.Is(err, syscall.EADDRINUSE)
+}
 
 // windowsSysProcAttr 在 Unix 构建中无需实现。backend.go 的两个平台分支
 // 都会被编译（runtime.GOOS 不是编译期常量），因此这里必须提供同签名符号，
