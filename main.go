@@ -90,16 +90,15 @@ func main() {
 		}
 	}
 
-	// 全局可访问的 UI 句柄（mygo 的窗口方法可从任意 goroutine 调用）。
+	// 全局可访问的 UI 与后端就绪状态（mygo 的窗口方法可从任意 goroutine 调用）。
+	// 后端与 UI 初始化并行：onReady 可能先于窗口创建到达，此时记录 readyPort，
+	// 由创建窗口的一方直接导航（或直接用后端地址建窗）。
 	var (
 		mu         sync.Mutex
 		mainWindow *mygo.Window
+		readyPort  int    // 后端当前就绪端口；0 表示尚未就绪
+		failMsg    string // 最近一次连续启动失败原因，供 splash 展示
 	)
-	setWindow := func(w *mygo.Window) {
-		mu.Lock()
-		mainWindow = w
-		mu.Unlock()
-	}
 	getWindow := func() *mygo.Window {
 		mu.Lock()
 		defer mu.Unlock()
@@ -107,7 +106,14 @@ func main() {
 	}
 
 	backendMgr.SetFailureNotifier(func(err error) {
-		showSplashError(getWindow(), err.Error())
+		mu.Lock()
+		failMsg = err.Error()
+		w := mainWindow
+		mu.Unlock()
+		// 窗口尚未创建时先记下错误，窗口创建后再显示在 splash 上。
+		if w != nil {
+			showSplashError(w, err.Error())
+		}
 		showMessage(tr("app.backendStartFailed"), formatBackendFailure(backendMgr, err))
 	})
 
@@ -135,10 +141,18 @@ func main() {
 		_ = w.Page().LoadURL(target)
 	}
 
-	// 后端就绪回调：通知 UI；若窗口已销毁则忽略。
+	// 后端就绪回调：记录就绪端口并通知 UI；窗口尚未创建时仅记录，由 WhenReady
+	// 建窗时读取 readyPort 处理（直接以该地址建窗或立即导航）。窗口已销毁则忽略。
 	// 导航投递到独立 goroutine：mygo 的窗口调用会同步等待主线程，
 	// 若监督循环直接调用，主线程正在 OnBeforeQuit 等监督循环结束时会造成互相等待。
 	onReady := func(port int) {
+		mu.Lock()
+		readyPort = port
+		w := mainWindow
+		mu.Unlock()
+		if w == nil || w.IsDestroyed() {
+			return
+		}
 		go navigateToBackend(port)
 	}
 
@@ -166,38 +180,20 @@ func main() {
 	mygo.App.WhenReady(func() {
 		log.Printf("[app] ui language=%s", uiLanguage())
 
-		// 托盘：关闭窗口时隐藏而不是退出，后端与进行中的任务继续运行。
-		// 托盘创建失败则退化为关闭即退出，避免窗口藏起来无法恢复。
-		var trayReady atomic.Bool
-		if tray, err := mygo.NewTray(mygo.TrayOptions{
-			ID:             "main",
-			Icon:           trayIconPNG,
-			IconIsTemplate: true,
-			ToolTip:        "Go Magic",
-			Menu: mygo.NewMenu([]*mygo.MenuItem{
-				{Label: tr("tray.show"), Click: func(*mygo.MenuItem, *mygo.Window) {
-					activateMainWindow(getWindow)
-				}},
-				mygo.Separator(),
-				{Label: tr("tray.quit"), Click: func(*mygo.MenuItem, *mygo.Window) {
-					mygo.App.Quit()
-				}},
-			}),
-		}); err != nil {
-			log.Printf("[tray] create failed, closing window will quit: %v", err)
-		} else {
-			trayReady.Store(true)
-			// 左键单击托盘图标恢复/置前主窗口（右键仍弹出菜单）。
-			tray.OnClick(func() {
-				log.Printf("[tray] clicked; activating main window")
-				activateMainWindow(getWindow)
-			})
+		// 创建主窗口，优先于托盘等其余初始化，让首帧尽早显示。
+		// 后端已在应用初始化期间并行启动：若此时已就绪，直接用后端地址建窗，
+		// 省掉“先加载 splash 再跳转”的一次页面切换；否则先显示内嵌 splash。
+		mu.Lock()
+		initialPort := readyPort
+		pendingFail := failMsg
+		mu.Unlock()
+		initialURL := splashURL()
+		if initialPort > 0 {
+			initialURL = fmt.Sprintf("http://127.0.0.1:%d/", initialPort)
 		}
-
-		// 创建主窗口：先显示 splash，后端就绪后再导航。
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:           "Go Magic",
-			URL:             splashURL(),
+			URL:             initialURL,
 			Width:           1024,
 			Height:          800,
 			MinWidth:        800,
@@ -205,10 +201,30 @@ func main() {
 			BackgroundColor: "#ffffff",
 			StateKey:        "main", // mygo 内置窗口状态持久化
 		})
-		setWindow(win)
+		mu.Lock()
+		mainWindow = win
+		// 读取 initialPort 之后、登记窗口之前后端可能刚好就绪或已重启换端口：
+		// 期间 onReady 还没看到窗口，这里补一次导航到最新就绪端口。
+		navPort := 0
+		if readyPort > 0 && readyPort != initialPort {
+			navPort = readyPort
+		}
+		mu.Unlock()
+		if initialPort == 0 && pendingFail != "" {
+			showSplashError(win, pendingFail)
+		}
+		if navPort > 0 {
+			go navigateToBackend(navPort)
+		}
+
 		// 修正 mygo 窗口类 IconSm 沿用 32px 大图标导致任务管理器进程列表图标
-		// 被非等比拉伸的问题（详见 windowicon_windows.go）。
-		applyWindowIcons(win.NativeHandle())
+		// 被非等比拉伸的问题（详见 windowicon_windows.go）。读取 exe 图标资源
+		// 放到后台，不阻塞首帧显示。
+		go applyWindowIcons(win.NativeHandle())
+
+		// 托盘状态：OnClose 需要据此判断关闭是隐藏还是退出；托盘本身在窗口创建
+		// 之后才建，避免托盘初始化延迟首帧。
+		var trayReady atomic.Bool
 
 		// 关闭窗口：有托盘时隐藏窗口保留后端运行；显式退出（托盘/快捷键/系统）照常关闭。
 		win.OnClose(func(e *mygo.CloseEvent) {
@@ -264,14 +280,41 @@ func main() {
 			return nil
 		})
 
-		// 先启动监督循环（同步置位 supervised），再注册快捷键：避免启动瞬间
-		// 按 Ctrl+Alt+B 时 Restart 看到 supervised=false 而绕过监督循环。
-		// 监督启动后端；就绪后通过回调导航窗口。
-		backendMgr.StartSupervised(ctx, onReady)
+		// 托盘：关闭窗口时隐藏而不是退出，后端与进行中的任务继续运行。
+		// 托盘创建失败则退化为关闭即退出，避免窗口藏起来无法恢复。
+		if tray, err := mygo.NewTray(mygo.TrayOptions{
+			ID:             "main",
+			Icon:           trayIconPNG,
+			IconIsTemplate: true,
+			ToolTip:        "Go Magic",
+			Menu: mygo.NewMenu([]*mygo.MenuItem{
+				{Label: tr("tray.show"), Click: func(*mygo.MenuItem, *mygo.Window) {
+					activateMainWindow(getWindow)
+				}},
+				mygo.Separator(),
+				{Label: tr("tray.quit"), Click: func(*mygo.MenuItem, *mygo.Window) {
+					mygo.App.Quit()
+				}},
+			}),
+		}); err != nil {
+			log.Printf("[tray] create failed, closing window will quit: %v", err)
+		} else {
+			trayReady.Store(true)
+			// 左键单击托盘图标恢复/置前主窗口（右键仍弹出菜单）。
+			tray.OnClick(func() {
+				log.Printf("[tray] clicked; activating main window")
+				activateMainWindow(getWindow)
+			})
+		}
 
 		// 注册全局快捷键（best-effort）；失败项在“关于”里展示，避免静默失效。
 		setShortcutFailures(registerShortcuts(backendMgr, ctx, getWindow))
 	})
+
+	// 尽早启动后端监督循环：后端进程拉起与初始化同 mygo 应用/窗口初始化并行，
+	// 不再等窗口创建完成后才开始（首次加载可省下一次完整的后端启动耗时）。
+	// 必须放在全部回调注册之后，保证就绪导航与失败通知都能送达。
+	backendMgr.StartSupervised(ctx, onReady)
 
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
@@ -638,16 +681,25 @@ func checkForUpdates(ctx context.Context, getWindow func() *mygo.Window) {
 }
 
 // showMessage 显示一个信息对话框（可从任意 goroutine 调用）。
+// 启动期（后端与 UI 并行启动）也可能触发：此时等应用就绪后再弹，
+// 避免在 mygo 事件循环初始化前操作其内部队列。
 func showMessage(title, message string) {
-	go func() {
-		dialogMu.Lock()
-		defer dialogMu.Unlock()
-		_, _ = mygo.Dialog.Message(mygo.MessageOptions{
-			Type:    mygo.MessageInfo,
-			Title:   title,
-			Message: message,
-		})
-	}()
+	show := func() {
+		go func() {
+			dialogMu.Lock()
+			defer dialogMu.Unlock()
+			_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+				Type:    mygo.MessageInfo,
+				Title:   title,
+				Message: message,
+			})
+		}()
+	}
+	if mygo.App.IsReady() {
+		show()
+		return
+	}
+	mygo.App.WhenReady(show)
 }
 
 // backendDataDir 返回 go-magic 后端的数据目录，规则与后端 config.GetMagicHome 一致：

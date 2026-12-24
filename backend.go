@@ -39,16 +39,22 @@ import (
 // 从源头杜绝"外部 Stop+Start"与"监督循环自动重启"并发导致的双后端竞态。
 
 const (
-	healthPollInterval = 300 * time.Millisecond
-	probeTimeout       = 150 * time.Millisecond
-	portReleaseBudget  = 1500 * time.Millisecond
-	ephemeralMin       = 49152
-	ephemeralTries     = 16
-	stopGracePeriod    = 3 * time.Second
-	pipeDrainGrace     = 500 * time.Millisecond
-	readyConfirmDelay  = 100 * time.Millisecond
-	maxRestartTries    = 5
-	maxBackendLine     = 64 * 1024
+	// 启动期高频轮询健康检查（后端通常 1s 内就绪），尽快把窗口导向后端；
+	// 超过 healthPollFastWindow 仍未就绪则退回低频，避免长时间高频发请求。
+	healthPollFastInterval = 50 * time.Millisecond
+	healthPollSlowInterval = 250 * time.Millisecond
+	healthPollFastWindow   = 2 * time.Second
+	probeTimeout           = 150 * time.Millisecond
+	portReleaseBudget      = 1500 * time.Millisecond
+	ephemeralMin           = 49152
+	ephemeralTries         = 16
+	stopGracePeriod        = 3 * time.Second
+	pipeDrainGrace         = 500 * time.Millisecond
+	// readyConfirmDelay 是首次健康检查通过后的二次确认间隔：保持极短，
+	// 既防范端口被其他服务抢占的短暂窗口，又不明显拖慢首次导航。
+	readyConfirmDelay = 25 * time.Millisecond
+	maxRestartTries   = 5
+	maxBackendLine    = 64 * 1024
 
 	// defaultBindHost 默认监听所有 IPv4 网卡：桌面端「手机扫码访问」依赖后端
 	// 返回局域网地址（只绑回环时后端会返回空，面板显示“未找到可访问地址”）。
@@ -361,10 +367,16 @@ func checkBackendHealth(port int) bool {
 // 返回 (true, nil) 表示就绪；若等待期间收到手动重启请求，返回 (false, &req)，
 // 由监督循环停止当前启动中的进程并优先处理该请求。
 func (m *BackendManager) waitForBackendReady(ctx context.Context, port int, gen uint64, restartReq <-chan restartRequest) (bool, *restartRequest) {
-	ticker := time.NewTicker(healthPollInterval)
-	defer ticker.Stop()
 	start := time.Now()
 	lastLog := start
+	pollInterval := func(elapsed time.Duration) time.Duration {
+		if elapsed < healthPollFastWindow {
+			return healthPollFastInterval
+		}
+		return healthPollSlowInterval
+	}
+	timer := time.NewTimer(pollInterval(0))
+	defer timer.Stop()
 
 	for {
 		if ctx.Err() != nil {
@@ -405,7 +417,8 @@ func (m *BackendManager) waitForBackendReady(ctx context.Context, port int, gen 
 		select {
 		case <-ctx.Done():
 			return false, nil
-		case <-ticker.C:
+		case <-timer.C:
+			timer.Reset(pollInterval(time.Since(start)))
 		case req := <-restartReq:
 			return false, &req
 		}

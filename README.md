@@ -108,10 +108,10 @@ Windows 安装目录（`%LOCALAPPDATA%\Programs\Go Magic`）保持精简：`Go M
 
 ## 工作方式
 
-1. 启动即显示内嵌 splash 窗口，后端在后台启动。
+1. 启动时后端监督循环与 UI 初始化并行：后端进程不等窗口创建就开始拉起，窗口就绪后若后端已就绪直接用后端地址建窗（省掉 splash 页面切换），否则先显示内嵌 splash、就绪后自动导航。
 2. 端口选择：不再使用 5000/5001/5002 等固定端口，直接从高位临时端口区间（`49152+`）随机挑选，避免与其他服务冲突或被本机其他进程轻易猜到。
 3. 后端以 `<binary> server --port <port> --host <host>` 启动：`--host` 默认 `0.0.0.0`（支持「手机扫码访问」等局域网接入）；只需要本机访问时设置 `GO_MAGIC_BIND_HOST=127.0.0.1`（兼容旧名 `GOMAGIC_BIND_HOST`；仅接受 `127.0.0.1`/`localhost`/`0.0.0.0`，其中 `localhost` 归一化为 `127.0.0.1`，其他值会回退默认值并记日志）。外壳会注入 `GO_MAGIC_DESKTOP_SHELL=1`，后端据此只允许回环地址调用首次初始化接口 `/api/auth/setup`，避免同网段主机抢先设置管理员密码。工作目录统一为 mygo 用户数据目录（可写，不放进安装目录/签名 bundle）。不再设置已废弃的 `GOMAGIC_PORT`。
-4. 后台轮询 `GET /api/health`，2xx 且 JSON `status=="healthy"` 即就绪，窗口导航到 `http://127.0.0.1:<port>`（后端重启后保留当前 path/query/hash）。
+4. 后台轮询 `GET /api/health`（启动前 2 秒每 50ms，之后 250ms），2xx 且 JSON `status=="healthy"` 即就绪（再做一次 25ms 二次确认），窗口导航到 `http://127.0.0.1:<port>`（后端重启后保留当前 path/query/hash）。
    单次启动等待超过 60 秒仍不就绪会主动停止该进程并退避重试；连续失败 5 次后弹窗提示原因、最近 stderr 与日志路径（仍会继续后台重试）。
 5. 后端定位优先级：显式路径 → mygo 资源目录下的 `backend/`（打包后）→ 资源目录根（开发期）→ exe 相对目录（`backend/`、同目录、同目录 `resources/`）。**不再回退 PATH，也不检查安装目录的上级目录**：内置后端缺失时明确报错，避免跑起机器上任意版本的 go-magic，或被放置在用户可写上级目录中的二进制。平台专属后端由 mygo 按目标平台从 `resources/<os>-<arch>/backend/` 合并到安装目录的 `backend/`。
 6. 外部链接仅白名单协议（`http`/`https`/`mailto`）用系统默认浏览器打开；其余导航一律拦截。仅“本机回环地址 + 当前或本次运行中用过的后端端口”（及 `data:`/`mygo:` 自身页面）留在窗口内，其他 host 或本地端口都视为外部；站内 `target=_blank`/`window.open` 也在主窗口内打开，只有安全外部链接才交给系统浏览器。
